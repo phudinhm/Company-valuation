@@ -26,12 +26,12 @@ export function DcfPanel({ summary }: { summary: QuoteSummary }) {
   const [wacc, setWacc] = useState(defaultWacc);
   const [terminalGrowth, setTerminalGrowth] = useState(0.025);
 
-  const baseFcf = summary.freeCashflow ?? summary.operatingCashflow ?? null;
+  const baseFcf = summary.freeCashflow;
   const netDebt = (summary.totalDebt ?? 0) - (summary.totalCash ?? 0);
   const shares = summary.sharesOutstanding ?? 0;
 
   const result = useMemo(() => {
-    if (baseFcf == null || shares <= 0) return null;
+    if (baseFcf == null || baseFcf <= 0 || shares <= 0) return null;
     if (wacc <= terminalGrowth) return null;
     return computeDcf({
       baseFcf,
@@ -44,11 +44,12 @@ export function DcfPanel({ summary }: { summary: QuoteSummary }) {
     });
   }, [baseFcf, growth1, years1, terminalGrowth, wacc, netDebt, shares]);
 
-  if (baseFcf == null || shares <= 0) {
+  if (baseFcf == null || baseFcf <= 0 || shares <= 0) {
     return (
       <Note tone="neu">
-        Not enough data (free cash flow or shares outstanding missing) to run a
-        DCF for this company.
+        {baseFcf != null && baseFcf <= 0
+          ? "Free cash flow is negative, so a DCF that grows it forward has no meaning for this company today."
+          : `Free cash flow, the share count or a ${summary.financialCurrency}/${summary.currency} exchange rate is missing, so a DCF cannot be run for this company.`}
       </Note>
     );
   }

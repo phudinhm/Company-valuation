@@ -22,8 +22,10 @@ Design rules applied throughout:
 from __future__ import annotations
 
 import html as _html
+import inspect
 import io
 import json
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -40,6 +42,8 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
+from yfinance.data import YfData
+from plotly.offline import get_plotlyjs_version
 from plotly.subplots import make_subplots
 from scipy.stats import norm
 
@@ -908,7 +912,7 @@ class Fmt:
 
     @staticmethod
     def price(v, sym="$"):
-        return f"{sym}{v:,.2f}" if _isnum(v) else Fmt.NA
+        return f"{'-' if v < 0 else ''}{sym}{abs(v):,.2f}" if _isnum(v) else Fmt.NA
 
     @staticmethod
     def pct(v, dp=1, signed=False):
@@ -949,10 +953,44 @@ def safe_div(n, d):
     return n / d
 
 
+def positive(v):
+    """A multiple below zero comes from a negative denominator, not a bargain,
+    so it is treated as not measurable."""
+    return v if _isnum(v) and v > 0 else None
+
+
+def debt_multiple(net_debt, ebitda):
+    """Net debt over EBITDA, or None when EBITDA is not positive: dividing by a
+    loss gives a negative number that reads as a net cash position."""
+    return safe_div(net_debt, positive(ebitda))
+
+
+def debt_without_earnings(net_debt, ebitda) -> bool:
+    """Net debt with no operating earnings behind it: the worst case, not a gap
+    in the data."""
+    return _isnum(net_debt) and _isnum(ebitda) and net_debt > 0 >= ebitda
+
+
 def cagr(start, end, years):
     if not _isnum(start) or not _isnum(end) or start <= 0 or end <= 0 or years <= 0:
         return None
     return (end / start) ** (1.0 / years) - 1
+
+
+def fiscal_year(d) -> int:
+    """The fiscal year a period end belongs to. 52/53-week filers can close a
+    December year in the first days of January."""
+    return (pd.Timestamp(d) - pd.Timedelta(days=7)).year
+
+
+def series_cagr(series: pd.Series):
+    """(growth rate, whole years spanned) over a dated series. The span comes
+    from the dates, so a year missing from the middle does not inflate it."""
+    s = series.dropna()
+    if len(s) < 2:
+        return None, 0
+    years = round((pd.Timestamp(s.index[-1]) - pd.Timestamp(s.index[0])).days / 365.25)
+    return cagr(s.iloc[0], s.iloc[-1], years), years
 
 
 def pick(info: dict, *keys, default=None):
@@ -1115,45 +1153,68 @@ def _norm_stmt(df) -> pd.DataFrame:
     except Exception:
         pass
     out = out.loc[:, ~out.columns.duplicated()]
-    # The oldest reported period is frequently an empty column: the provider
-    # carries the header but no values for it, after a restatement or simply
-    # because its history does not reach that far. Dropping it here, once, stops
-    # every chart downstream opening with a blank year.
-    out = out.dropna(axis=0, how="all")
-    if not out.empty:
-        coverage = out.notna().sum(axis=1)
-        # A period reporting fewer than a fifth of the line items the fullest
-        # period does is a stub rather than a reporting period.
-        keep = coverage >= max(1, int(coverage.max() * 0.2))
-        out = out[keep]
-    return out
+    return _drop_stub_periods(out)
 
 
-def _merge_statements(yf_df: pd.DataFrame, sec_df: pd.DataFrame) -> pd.DataFrame:
-    """Merges primary statements with SEC EDGAR filings to preserve and backfill
-    earlier historical periods (e.g. FY2021, FY2020) if the primary provider only
-    carried the most recent 3-4 years."""
-    if yf_df is None or yf_df.empty:
-        return sec_df if (sec_df is not None and isinstance(sec_df, pd.DataFrame)) else pd.DataFrame()
-    if sec_df is None or sec_df.empty or not isinstance(sec_df, pd.DataFrame):
-        return yf_df
-    try:
-        yf_years = {pd.Timestamp(d).year for d in yf_df.index}
-        older_indices = [idx for idx in sec_df.index if pd.Timestamp(idx).year not in yf_years]
-        if not older_indices:
-            return yf_df
-        older_df = sec_df.loc[older_indices]
-        all_cols = list(dict.fromkeys(list(yf_df.columns) + list(older_df.columns)))
-        older_aligned = older_df.reindex(columns=all_cols)
-        yf_aligned = yf_df.reindex(columns=all_cols)
-        merged = pd.concat([older_aligned, yf_aligned]).sort_index()
-        # Deduplicate on year keeping primary data
-        merged["_yr"] = [pd.Timestamp(d).year for d in merged.index]
-        merged = merged.drop_duplicates(subset=["_yr"], keep="last").drop(columns=["_yr"])
-        return merged
-    except Exception as exc:
-        note_error("statement merge", exc)
-        return yf_df
+def _drop_stub_periods(frame: pd.DataFrame) -> pd.DataFrame:
+    """Removes periods that carry a header but no real statement.
+
+    The oldest reported period is frequently an empty column: the provider keeps
+    the header after a restatement, or its history does not reach that far.
+    Dropping it here, once, stops every chart downstream opening with a blank
+    year. A period reporting fewer than a fifth of the line items the fullest
+    period does is a stub rather than a reporting period."""
+    frame = frame.dropna(axis=0, how="all")
+    if frame.empty:
+        return frame
+    coverage = frame.notna().sum(axis=1)
+    return frame[coverage >= max(1, int(coverage.max() * 0.2))]
+
+
+# Two sources can date the same fiscal year a few days apart (52/53-week filers,
+# or a month-end convention), so periods are matched by proximity, never by
+# calendar year: a year ending 1 January 2023 and one ending 31 December 2023
+# share a calendar year but are different fiscal years.
+PERIOD_MATCH_DAYS = 45
+
+
+SHARE_BASIS_ITEMS = ("Basic EPS", "Diluted EPS", "Basic Average Shares", "Diluted Average Shares",
+                     "Share Issued", "Ordinary Shares Number")
+
+
+def _merge_statements(primary: pd.DataFrame, filings: pd.DataFrame) -> pd.DataFrame:
+    """Completes the primary source with the company's own filings.
+
+    Two gaps are closed: fiscal years the primary source does not reach (it
+    stops at four), and individual line items it left blank in a year it does
+    cover. A figure the primary source reports is never overwritten."""
+    if not isinstance(primary, pd.DataFrame) or primary.empty:
+        return filings if isinstance(filings, pd.DataFrame) else pd.DataFrame()
+    if not isinstance(filings, pd.DataFrame) or filings.empty:
+        return primary
+    anchors = [pd.Timestamp(d) for d in primary.index]
+
+    def snap(d):
+        nearest = min(anchors, key=lambda a: abs((a - pd.Timestamp(d)).days))
+        return nearest if abs((nearest - pd.Timestamp(d)).days) <= PERIOD_MATCH_DAYS else pd.Timestamp(d)
+
+    aligned = filings.copy()
+    aligned.index = [snap(d) for d in aligned.index]
+    aligned = aligned[~aligned.index.duplicated(keep="last")]
+    base = primary.copy()
+    base.index = anchors
+    # A foreign filer reports per ordinary share while its ADR may stand for
+    # several, so restate on the primary's basis using the years both cover.
+    for name in SHARE_BASIS_ITEMS:
+        if name in base and name in aligned:
+            ratio = (base[name] / aligned[name]).replace([np.inf, -np.inf], np.nan).dropna()
+            factor = ratio.median() if len(ratio) else 1.0
+            if abs(factor - 1) > 0.1 and (ratio / factor - 1).abs().max() < 0.05:
+                aligned[name] = aligned[name] * factor
+    merged = base.combine_first(aligned).sort_index()
+    # combine_first sorts columns alphabetically; keep statement order instead.
+    order = list(dict.fromkeys([*primary.columns, *filings.columns]))
+    return merged[order]
 
 
 # --- Backup sources ----------------------------------------------------------
@@ -1268,29 +1329,47 @@ def _stooq_window(ticker: str, period: str) -> pd.DataFrame:
 # The SEC asks that automated requests identify themselves; this is that
 # identification, and the 10 requests/second guidance is respected simply by how
 # little this app calls it (twice per company, both cached for a day).
-SEC_HEADERS = {"User-Agent": "Investment Terminal research app (contact via GitHub repository)",
-               "Accept-Encoding": "gzip, deflate", "Host": "data.sec.gov"}
+#
+# It asks automated clients for a contact address: set SEC_CONTACT (an
+# environment variable or a Streamlit secret) to an email address you monitor.
+def _sec_contact() -> str:
+    contact = os.environ.get("SEC_CONTACT", "")
+    if not contact:
+        try:
+            contact = str(st.secrets.get("SEC_CONTACT", ""))
+        except Exception:   # no secrets file on this deployment
+            contact = ""
+    return contact
+
+
+def _sec_headers() -> dict:
+    return {"User-Agent": f"Investment Terminal research app {_sec_contact()}".strip()}
+
+
 
 # XBRL concepts mapped onto the line-item names the rest of the app expects, so
 # a statement rebuilt from EDGAR is indistinguishable downstream.
 SEC_INCOME = {
     "Total Revenue": ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-                      "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax"],
-    "Cost Of Revenue": ["CostOfGoodsAndServicesSold", "CostOfRevenue"],
+                      "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax",
+                      "RevenuesNetOfInterestExpense", "Revenue"],
+    "Cost Of Revenue": ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfSales"],
     "Gross Profit": ["GrossProfit"],
     "Research And Development": ["ResearchAndDevelopmentExpense"],
     "Selling General And Administration": ["SellingGeneralAndAdministrativeExpense"],
-    "Operating Expense": ["OperatingExpenses", "CostsAndExpenses"],
-    "Operating Income": ["OperatingIncomeLoss"],
-    "Interest Expense": ["InterestExpense", "InterestIncomeExpenseNet"],
+    # Not CostsAndExpenses: that total includes the cost of revenue.
+    "Operating Expense": ["OperatingExpenses"],
+    "Operating Income": ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"],
+    "Interest Expense": ["InterestExpense", "InterestExpenseNonoperating"],
     "Pretax Income": ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-                      "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"],
-    "Tax Provision": ["IncomeTaxExpenseBenefit"],
-    "Net Income": ["NetIncomeLoss", "ProfitLoss"],
+                      "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+                      "ProfitLossBeforeTax"],
+    "Tax Provision": ["IncomeTaxExpenseBenefit", "IncomeTaxExpenseContinuingOperations"],
+    "Net Income": ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"],
 }
 SEC_INCOME_PERSHARE = {
-    "Basic EPS": ["EarningsPerShareBasic"],
-    "Diluted EPS": ["EarningsPerShareDiluted"],
+    "Basic EPS": ["EarningsPerShareBasic", "BasicEarningsLossPerShare"],
+    "Diluted EPS": ["EarningsPerShareDiluted", "DilutedEarningsLossPerShare"],
 }
 SEC_INCOME_SHARES = {
     "Basic Average Shares": ["WeightedAverageNumberOfSharesOutstandingBasic"],
@@ -1309,15 +1388,16 @@ SEC_BALANCE = {
     "Current Debt": ["LongTermDebtCurrent", "DebtCurrent"],
     "Long Term Debt": ["LongTermDebtNoncurrent", "LongTermDebt"],
     "Total Liabilities Net Minority Interest": ["Liabilities"],
-    "Retained Earnings": ["RetainedEarningsAccumulatedDeficit"],
-    "Stockholders Equity": ["StockholdersEquity",
+    "Retained Earnings": ["RetainedEarningsAccumulatedDeficit", "RetainedEarnings"],
+    "Stockholders Equity": ["StockholdersEquity", "EquityAttributableToOwnersOfParent",
                             "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
-    "Ordinary Shares Number": ["EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"],
+    "Ordinary Shares Number": ["CommonStockSharesOutstanding", "EntityCommonStockSharesOutstanding"],
     "Total Debt": ["DebtLongtermAndShorttermCombinedAmount"],
 }
 SEC_CASHFLOW = {
     "Operating Cash Flow": ["NetCashProvidedByUsedInOperatingActivities",
-                            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+                            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+                            "CashFlowsFromUsedInOperatingActivities"],
     "Depreciation And Amortization": ["DepreciationDepletionAndAmortization",
                                       "DepreciationAmortizationAndAccretionNet"],
     "Stock Based Compensation": ["ShareBasedCompensation"],
@@ -1337,95 +1417,155 @@ def _sec_cik(ticker: str):
     base = (ticker or "").split(".")[0].upper().replace("-", "")
     if not base or ("." in (ticker or "") and not ticker.upper().endswith(".US")):
         return None
+    # Yahoo's filing links end in the issuer's key.
     try:
-        data = _http_json("https://www.sec.gov/files/company_tickers.json",
-                          headers={"User-Agent": SEC_HEADERS["User-Agent"]})
+        links = [str(f.get("edgarUrl", "")) for f in yf.Ticker(ticker).sec_filings or []]
+        keys = [m.group(1) for m in (re.search(r"_(\d{1,10})$", link) for link in links) if m]
+        if keys:
+            return f"CIK{int(max(set(keys), key=keys.count)):010d}"
     except Exception as exc:
-        note_error("sec ticker map", exc)
+        note_error("sec filing links", exc)
+    # The SEC's own directory answers only clients that declare a contact.
+    if not _sec_contact():
         return None
+    data = _http_json("https://www.sec.gov/files/company_tickers.json", headers=_sec_headers())
     for row in (data or {}).values():
         if str(row.get("ticker", "")).upper().replace("-", "") == base:
             return f"CIK{int(row['cik_str']):010d}"
     return None
 
 
-def _sec_series(facts: dict, tags, instant: bool, forms) -> pd.Series:
-    """One concept's reported values, keyed by period end.
+def _split_factor(splits, filed) -> float:
+    """Share multiplier for splits that took effect after a filing was made.
+    Filings state per-share data on the share basis of the day; the primary
+    source restates its whole history, so the two only join once this is
+    applied."""
+    factor = 1.0
+    for when, ratio in splits or ():
+        if pd.Timestamp(when) > pd.Timestamp(filed) and _isnum(ratio) and ratio > 0:
+            factor *= float(ratio)
+    return factor
+
+
+def _sec_series(facts: dict, tags, instant: bool, quarterly: bool, currency="USD", splits=()):
+    """One line item's reported values, keyed by period end.
 
     Duration facts (revenue, cash flow) are filtered by how long the period they
     cover actually is, because the same tag carries quarterly, half-year and
-    annual values in the same list and only the period length separates them."""
+    annual values in the same list and only the period length separates them.
+
+    `tags` is in order of preference, and every tag contributes the periods the
+    ones before it lack. Companies change tags (most moved revenue in 2018 when
+    ASC 606 took effect), so reading only the first that answers leaves holes."""
     namespaces = (facts or {}).get("facts", {})
     pool = {}
     for ns in ("us-gaap", "ifrs-full", "dei"):
         pool.update(namespaces.get(ns, {}))
+    forms = SEC_ANNUAL_FORMS + SEC_QUARTER_FORMS if quarterly else SEC_ANNUAL_FORMS
+    low, high = (60, 110) if quarterly else (330, 400)
+    combined = {}
     for tag in tags:
-        node = pool.get(tag)
-        if not node:
-            continue
-        for unit in ("USD", "USD/shares", "shares"):
-            entries = node.get("units", {}).get(unit)
-            if not entries:
-                continue
-            out = {}
-            for e in entries:
-                if e.get("form") not in forms or e.get("val") is None or not e.get("end"):
+        units = (pool.get(tag) or {}).get("units", {})
+        for unit in (currency, f"{currency}/shares", "shares"):
+            values, by_start = {}, {}
+            # Oldest filing first, so a later restatement replaces the original.
+            for e in sorted(units.get(unit) or (), key=lambda e: str(e.get("filed", ""))):
+                if e.get("form", "").removesuffix("/A") not in forms or e.get("val") is None or not e.get("end"):
                     continue
-                if not instant:
-                    if not e.get("start"):
-                        continue
-                    span = (pd.Timestamp(e["end"]) - pd.Timestamp(e["start"])).days
-                    ok = (330 <= span <= 400) if forms == SEC_ANNUAL_FORMS else (60 <= span <= 110)
-                    if not ok:
-                        continue
-                out[pd.Timestamp(e["end"])] = float(e["val"])
-            if out:
-                return pd.Series(out).sort_index()
-    return None
+                val, end = float(e["val"]), pd.Timestamp(e["end"])
+                if unit != currency and e.get("filed"):
+                    factor = _split_factor(splits, e["filed"])
+                    val = val * factor if unit == "shares" else val / factor
+                if instant:
+                    values[end] = val
+                    continue
+                if not e.get("start"):
+                    continue
+                start = pd.Timestamp(e["start"])
+                if low <= (end - start).days <= high:
+                    values[end] = val
+                if unit == currency:
+                    by_start.setdefault(start, {})[end] = val
+            if quarterly and not instant:
+                # Cash flow is filed year-to-date and the fourth quarter is not
+                # filed at all; both are the difference between two cumulative
+                # figures that start on the same day.
+                for cumulative in by_start.values():
+                    ends = sorted(cumulative)
+                    for before, end in zip(ends, ends[1:]):
+                        if low <= (end - before).days <= high:
+                            values.setdefault(end, cumulative[end] - cumulative[before])
+            for end, val in values.items():
+                combined.setdefault(end, val)
+    return pd.Series(combined).sort_index() if combined else None
 
 
 @st.cache_data(max_entries=50, ttl=86400, show_spinner=False)
-def load_sec_statements(ticker: str, quarterly: bool = False) -> dict:
-    """Income statement, balance sheet and cash flow rebuilt from EDGAR's XBRL
-    company facts, in the same shape as the primary source's."""
-    empty = {"inc": pd.DataFrame(), "bs": pd.DataFrame(), "cf": pd.DataFrame()}
-    cik = _sec_cik(ticker)
-    if not cik:
-        return empty
-    try:
-        facts = _http_json(f"https://data.sec.gov/api/xbrl/companyfacts/{cik}.json",
-                           timeout=20, headers={"User-Agent": SEC_HEADERS["User-Agent"]})
-    except Exception as exc:
-        note_error("sec companyfacts", exc)
-        return empty
-    forms = SEC_QUARTER_FORMS if quarterly else SEC_ANNUAL_FORMS
+def _sec_facts(cik: str) -> dict:
+    """The raw company facts. Raises on failure so that a refused or timed-out
+    request is not remembered for a day as "this company files nothing"."""
+    return _http_json(f"https://data.sec.gov/api/xbrl/companyfacts/{cik}.json",
+                      timeout=20, headers=_sec_headers())
 
-    def build(mapping, instant, extra_maps=()):
+
+def _load_splits(ticker: str) -> tuple:
+    try:
+        series = yf.Ticker(ticker).splits
+        return tuple((pd.Timestamp(d).tz_localize(None), float(r)) for d, r in series.items() if r)
+    except Exception as exc:
+        note_error("split history", exc)
+        return ()
+
+
+def load_sec_statements(ticker: str, quarterly: bool = False, currency: str = "USD") -> dict:
+    """Income statement, balance sheet and cash flow rebuilt from EDGAR's XBRL
+    company facts, in the same shape as the primary source's. Only facts filed
+    in `currency` are read: some foreign filers add a dollar convenience
+    translation of a single year, which must not be mixed into the series."""
+    empty = {"inc": pd.DataFrame(), "bs": pd.DataFrame(), "cf": pd.DataFrame()}
+    try:
+        cik = _sec_cik(ticker)
+        if not cik:
+            return empty
+        facts = _sec_facts(cik)
+    except Exception as exc:
+        note_error("SEC EDGAR", exc)
+        return empty
+    splits = _load_splits(ticker)
+
+    def build(*mappings, instant):
         cols = {}
-        for name, tags in mapping.items():
-            series = _sec_series(facts, tags, instant, forms)
-            if series is not None:
-                cols[name] = series
-        for mapping_extra in extra_maps:
-            for name, tags in mapping_extra.items():
-                series = _sec_series(facts, tags, instant, forms)
+        for mapping in mappings:
+            for name, tags in mapping.items():
+                series = _sec_series(facts, tags, instant, quarterly, currency, splits)
                 if series is not None:
                     cols[name] = series
         return pd.DataFrame(cols).sort_index() if cols else pd.DataFrame()
 
-    inc = build(SEC_INCOME, instant=False, extra_maps=(SEC_INCOME_PERSHARE, SEC_INCOME_SHARES))
+    inc = build(SEC_INCOME, SEC_INCOME_PERSHARE, SEC_INCOME_SHARES, instant=False)
     bs = build(SEC_BALANCE, instant=True)
     cf = build(SEC_CASHFLOW, instant=False)
-    # EDGAR reports capital expenditure as a positive outflow; the rest of the
-    # app follows the cash-flow-statement convention of a negative number.
-    if not cf.empty and "Capital Expenditure" in cf.columns:
-        cf["Capital Expenditure"] = -cf["Capital Expenditure"].abs()
-        if "Operating Cash Flow" in cf.columns:
-            cf["Free Cash Flow"] = cf["Operating Cash Flow"] + cf["Capital Expenditure"]
-    if not inc.empty and {"Total Revenue", "Cost Of Revenue"}.issubset(inc.columns) \
-            and "Gross Profit" not in inc.columns:
-        inc["Gross Profit"] = inc["Total Revenue"] - inc["Cost Of Revenue"]
-    return {"inc": inc, "bs": bs, "cf": cf}
+    if not bs.empty and "Ordinary Shares Number" in bs.columns and "Total Assets" in bs.columns:
+        # The cover-page share count is dated weeks after the balance sheet it
+        # belongs to. Move it back, or it becomes a reporting period of its own.
+        counts = bs["Ordinary Shares Number"].dropna()
+        for end in bs.index[bs["Total Assets"].notna()]:
+            if pd.isna(bs.at[end, "Ordinary Shares Number"]):
+                cover = counts[(counts.index > end) & (counts.index <= end + pd.Timedelta(days=100))]
+                if not cover.empty:
+                    bs.at[end, "Ordinary Shares Number"] = cover.iloc[0]
+        bs = bs[bs["Total Assets"].notna()]
+    # EDGAR reports payments as positive outflows; the rest of the app follows
+    # the cash-flow-statement convention of a negative number.
+    for name in ("Capital Expenditure", "Cash Dividends Paid", "Repurchase Of Capital Stock"):
+        if name in cf.columns:
+            cf[name] = -cf[name].abs()
+    if {"Operating Cash Flow", "Capital Expenditure"}.issubset(cf.columns):
+        cf["Free Cash Flow"] = cf["Operating Cash Flow"] + cf["Capital Expenditure"]
+    if {"Total Revenue", "Cost Of Revenue"}.issubset(inc.columns):
+        implied = inc["Total Revenue"] - inc["Cost Of Revenue"]
+        inc["Gross Profit"] = inc["Gross Profit"].fillna(implied) if "Gross Profit" in inc.columns else implied
+    return {"inc": _drop_stub_periods(inc), "bs": _drop_stub_periods(bs), "cf": _drop_stub_periods(cf)}
 
 
 # --- cached loaders ----------------------------------------------------------
@@ -1433,6 +1573,32 @@ def load_sec_statements(ticker: str, quarterly: bool = False) -> dict:
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
 def load_info(ticker: str) -> dict:
     return _fetch_info(ticker)
+
+
+@st.cache_data(max_entries=100, ttl=86400, show_spinner=False)
+def _filing_currency(ticker: str) -> str:
+    """The currency stamped on the statements themselves. Raises when it cannot
+    be read, so that a failed request is not remembered for a day."""
+    now = int(datetime.now().timestamp())
+    payload = YfData().get(
+        f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}",
+        params={"symbol": ticker, "type": "annualNetIncome", "period1": now - 6 * 366 * 86400, "period2": now},
+    ).json()
+    points = payload["timeseries"]["result"][0]["annualNetIncome"]
+    return next(p["currencyCode"] for p in reversed(points) if p and p.get("currencyCode"))
+
+
+def statement_currency(ticker: str):
+    """Currency the accounts are filed in, or None when nothing says. Guessing
+    the trading currency instead would show Taiwan dollars as US dollars."""
+    known = load_info(ticker).get("financialCurrency")
+    if known:
+        return known
+    try:
+        return _filing_currency(ticker)
+    except Exception as exc:
+        note_error("statement currency", exc)
+        return None
 
 
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
@@ -1466,10 +1632,11 @@ def estimate_beta(ticker: str, benchmark: str = "SPY"):
 
 
 ANNUAL_YEARS_SHOWN = 5
+QUARTERS_SHOWN = 8
 
 
 def _cap_recent_periods(statements: dict, quarterly: bool) -> dict:
-    """Keeps only the most recent ANNUAL_YEARS_SHOWN reported fiscal years.
+    """Keeps only the most recent reported periods.
 
     Rows are sorted ascending by period end, so the trailing window is always
     "the last N years the company has actually filed" rather than a fixed
@@ -1477,48 +1644,74 @@ def _cap_recent_periods(statements: dict, quarterly: bool) -> dict:
     lands, with no year number hardcoded anywhere. SEC EDGAR in particular can
     hand back a decade or more of history, which would otherwise make annual
     tables and charts grow without bound as a company ages."""
-    if quarterly:
-        return statements
-    return {key: (frame.tail(ANNUAL_YEARS_SHOWN)
-                  if isinstance(frame, pd.DataFrame) and not frame.empty else frame)
-            for key, frame in statements.items()}
+    keep = QUARTERS_SHOWN if quarterly else ANNUAL_YEARS_SHOWN
+    return {key: frame.tail(keep).dropna(axis=1, how="all") for key, frame in statements.items()}
 
 
-@st.cache_data(max_entries=50, ttl=3600, show_spinner=False)
+STATEMENT_RETRY_SECONDS = 120
+
+
 def load_statements(ticker: str, quarterly: bool = False) -> dict:
-    t = yf.Ticker(ticker)
-    out = {}
-    getters = (
-        ("inc", "quarterly_income_stmt" if quarterly else "income_stmt"),
-        ("bs", "quarterly_balance_sheet" if quarterly else "balance_sheet"),
-        ("cf", "quarterly_cash_flow" if quarterly else "cash_flow"),
-    )
-    for key, attr in getters:
-        try:
-            out[key] = _norm_stmt(getattr(t, attr))
-        except Exception:
-            out[key] = pd.DataFrame()
+    """All three statements, periods on the index, oldest first.
 
-    # Backfill with SEC statements for annual periods to ensure earlier years (e.g. FY2021, FY2020)
-    # are available if Yahoo only reported the most recent 3-4 years.
-    if not quarterly:
-        try:
-            backup = load_sec_statements(ticker, quarterly=False)
-            if backup and any(isinstance(f, pd.DataFrame) and not f.empty for f in backup.values()):
-                for key in ("inc", "bs", "cf"):
-                    if key in backup and not backup[key].empty:
-                        out[key] = _merge_statements(out.get(key, pd.DataFrame()), backup[key])
-        except Exception as exc:
-            note_error("sec statement merge", exc)
-
-    if any(not frame.empty for frame in out.values()):
-        note_source("financial statements", DATA_SOURCE)
-        return _cap_recent_periods(out, quarterly)
-    backup = load_sec_statements(ticker, quarterly)
-    if any(not frame.empty for frame in backup.values()):
-        note_source("financial statements", "SEC EDGAR (XBRL company facts)")
-        return _cap_recent_periods(backup, quarterly)
+    A complete answer is kept for an hour. An incomplete one, usually a
+    rate-limited request, is retried every couple of minutes: remembering it for
+    the full hour is what left the income statement blank long after the
+    provider had recovered."""
+    out = _load_statements(ticker, quarterly, 0)
+    if any(frame.empty for frame in out.values()):
+        out = _load_statements(ticker, quarterly, 1 + int(datetime.now().timestamp() // STATEMENT_RETRY_SECONDS))
     return out
+
+
+def _restore_missing_lines(inc: pd.DataFrame) -> pd.DataFrame:
+    """Fills headline lines Yahoo now leaves empty under their own names."""
+    if inc.empty:
+        return inc
+    inc = inc.copy()
+
+    def fill(name, values):
+        inc[name] = inc[name].fillna(values) if name in inc else values
+
+    if "Operating Revenue" in inc:
+        fill("Total Revenue", inc["Operating Revenue"])
+    if {"EBIT", "Reconciled Depreciation"} <= set(inc.columns):
+        fill("EBITDA", inc["EBIT"] + inc["Reconciled Depreciation"])
+    return inc
+
+
+@st.cache_data(max_entries=100, ttl=3600, show_spinner=False)
+def _load_statements(ticker: str, quarterly: bool, attempt: int) -> dict:
+    t = yf.Ticker(ticker)
+    prefix = "quarterly_" if quarterly else ""
+    out = {}
+    for key, attr in (("inc", "income_stmt"), ("bs", "balance_sheet"), ("cf", "cash_flow")):
+        try:
+            out[key] = _norm_stmt(_retry(lambda: getattr(t, prefix + attr)))
+        except Exception as exc:
+            note_error(f"{prefix}{attr}", exc)
+            out[key] = pd.DataFrame()
+    out["inc"] = _restore_missing_lines(out["inc"])
+    from_primary = any(not frame.empty for frame in out.values())
+
+    # The primary source stops at four fiscal years, so the fifth always comes
+    # from the filings. Quarterly history is deep enough on its own, so there
+    # the filings are only read when a statement is missing.
+    from_filings = False
+    if not quarterly or any(frame.empty for frame in out.values()):
+        # Filings are only mixed into Yahoo's figures when the currency is known.
+        currency = statement_currency(ticker) or ("" if from_primary else "USD")
+        filings = load_sec_statements(ticker, quarterly, currency) if currency else {}
+        from_filings = any(not frame.empty for frame in filings.values())
+        for key, frame in filings.items():
+            if not quarterly or out[key].empty:
+                out[key] = _merge_statements(out[key], frame)
+
+    names = [name for used, name in ((from_primary, DATA_SOURCE),
+                                     (from_filings, "SEC EDGAR (XBRL company facts)")) if used]
+    if names:
+        note_source("financial statements", " + ".join(names))
+    return _cap_recent_periods(out, quarterly)
 
 
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
@@ -2255,6 +2448,23 @@ def suggest_peers(ticker: str, sector: str, industry: str, max_n: int = 8):
     return result[:max_n]
 
 
+def _units(info: dict) -> tuple:
+    """(quote unit, its major currency, price scale, reporting currency)."""
+    unit = info.get("currency") or "USD"
+    major, scale_ = MINOR_UNITS.get(unit, (unit, 1.0))
+    reported = info.get("financialCurrency") or major
+    return unit, major, scale_, MINOR_UNITS.get(reported, (reported, 1.0))[0]
+
+
+def _earnings_multiple(quoted, price, eps):
+    """A quoted P/E, corrected where it is pence divided by pounds and so out
+    by a factor of a hundred. `price` is in the major unit."""
+    true = safe_div(price, eps)
+    if _isnum(true) and true > 0 and _isnum(quoted) and quoted / true > 50:
+        return true
+    return quoted
+
+
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
 def load_comparables(tickers: tuple, target_currency: str) -> pd.DataFrame:
     """The peer matrix, fetched concurrently. Previously this was a serial loop
@@ -2263,8 +2473,6 @@ def load_comparables(tickers: tuple, target_currency: str) -> pd.DataFrame:
     if not tickers:
         return pd.DataFrame()
     infos = parallel_map(_fetch_info, tickers)
-    currencies = {i.get("currency", "USD") for i in infos if i}
-    fx_map = {c: (load_fx(c, target_currency) or 1.0) for c in currencies}
 
     rows = []
     for t, i in zip(tickers, infos):
@@ -2273,30 +2481,48 @@ def load_comparables(tickers: tuple, target_currency: str) -> pd.DataFrame:
         price = pick(i, "currentPrice", "regularMarketPrice", "previousClose")
         if not _isnum(price):
             continue
-        fx = fx_map.get(i.get("currency", "USD"), 1.0)
-        pe = i.get("trailingPE")
-        ev_ebitda = i.get("enterpriseToEbitda")
+        # None, never 1.0, when a rate cannot be found: a blank cell is honest,
+        # a foreign figure passed off as the display currency is not.
+        unit, major, unit_scale, reported = _units(i)
+        fx = load_fx(unit, target_currency)
+        fx_major = load_fx(major, target_currency)
+        pe = _earnings_multiple(i.get("trailingPE"), price * unit_scale, i.get("trailingEps"))
+        fwd_pe = _earnings_multiple(i.get("forwardPE"), price * unit_scale, i.get("forwardEps"))
+        fcf, mcap = i.get("freeCashflow"), i.get("marketCap")
+        ev_ebitda, ev_sales, pb = i.get("enterpriseToEbitda"), i.get("enterpriseToRevenue"), i.get("priceToBook")
+        if unit_scale != 1.0:
+            pb = safe_div(price * unit_scale, i.get("bookValue"))
+        if reported != major:
+            # The provider divides a market value in one currency by accounts in
+            # another here, so every multiple that mixes them is rebuilt.
+            to_major = load_fx(reported, major)
+            net_debt = _num(i.get("totalDebt"), 0.0) - _num(i.get("totalCash"), 0.0)
+            ev = mcap + net_debt * to_major if _isnum(mcap) and to_major else None
+            ev_ebitda = safe_div(ev, conv(i.get("ebitda"), to_major) if to_major else None)
+            ev_sales = safe_div(ev, conv(i.get("totalRevenue"), to_major) if to_major else None)
+            fcf = conv(fcf, to_major) if to_major else None
+            pb = None   # book value per ordinary share; a depositary receipt may hold several
         # Guard the charts against multiples that are meaningless or off-scale.
         if _isnum(pe) and (pe > 500 or pe < 0):
             pe = None
         if _isnum(ev_ebitda) and (ev_ebitda > 200 or ev_ebitda < 0):
             ev_ebitda = None
-        fcf, mcap = i.get("freeCashflow"), i.get("marketCap")
         rows.append({
             "Ticker": t,
             "Name": i.get("shortName") or i.get("longName") or t,
-            "Price": price * fx,
+            "Price": conv(price, fx) if fx else None,
             "P/E": pe,
-            "Fwd P/E": i.get("forwardPE"),
-            "P/B": i.get("priceToBook"),
-            "EV/Sales": i.get("priceToSalesTrailing12Months"),
+            "Fwd P/E": fwd_pe,
+            "P/B": pb,
+            "EV/Sales": ev_sales,
             "EV/EBITDA": ev_ebitda,
             "FCF Yield (%)": (safe_div(fcf, mcap) or 0) * 100 if _isnum(fcf) and _isnum(mcap) else None,
             "Op Margin (%)": (i.get("operatingMargins") or 0) * 100 if _isnum(i.get("operatingMargins")) else None,
             "ROE (%)": (i.get("returnOnEquity") or 0) * 100 if _isnum(i.get("returnOnEquity")) else None,
             "Revenue Growth (%)": (i.get("revenueGrowth") or 0) * 100 if _isnum(i.get("revenueGrowth")) else None,
-            "Net Debt/EBITDA": safe_div((i.get("totalDebt") or 0) - (i.get("totalCash") or 0), i.get("ebitda")),
-            "Market Cap": (mcap or 0) * fx,
+            "Net Debt/EBITDA": safe_div((i.get("totalDebt") or 0) - (i.get("totalCash") or 0), positive(i.get("ebitda"))),
+            "Market Cap": conv(mcap, fx_major) if fx_major else None,
+            "_fx": fx,
         })
     return pd.DataFrame(rows).set_index("Ticker") if rows else pd.DataFrame()
 
@@ -2310,8 +2536,6 @@ def load_leaderboard(tickers: tuple, target_currency: str, as_of: str) -> pd.Dat
     as_of_date = pd.Timestamp(as_of).date()
     closes = load_batch_close(tickers, as_of_date - timedelta(days=7), as_of_date + timedelta(days=1))
     infos = parallel_map(_fetch_info, tickers)
-    currencies = {i.get("currency", "USD") for i in infos if i}
-    fx_map = {c: (load_fx(c, target_currency) or 1.0) for c in currencies}
 
     rows = []
     for t, i in zip(tickers, infos):
@@ -2326,7 +2550,10 @@ def load_leaderboard(tickers: tuple, target_currency: str, as_of: str) -> pd.Dat
             price = pick(i, "currentPrice", "regularMarketPrice", "previousClose")
         if not _isnum(price):
             continue
-        fx = fx_map.get(i.get("currency", "USD"), 1.0)
+        unit, _, _, reported = _units(i)
+        fx, fx_reported = load_fx(unit, target_currency), load_fx(reported, target_currency)
+        if not fx:
+            continue   # cannot be ranked against the others without a rate
         shares = pick(i, "sharesOutstanding", "impliedSharesOutstanding", default=0) or 0
         rows.append({
             "Ticker": t,
@@ -2335,7 +2562,7 @@ def load_leaderboard(tickers: tuple, target_currency: str, as_of: str) -> pd.Dat
             "Industry": i.get("industry", Fmt.NA),
             "Price": price * fx,
             "Market Cap": price * shares * fx,
-            "Revenue": (i.get("totalRevenue") or 0) * fx,
+            "Revenue": conv(i.get("totalRevenue"), fx_reported) if fx_reported else None,
             "Net Margin (%)": (i.get("profitMargins") or 0) * 100 if _isnum(i.get("profitMargins")) else None,
             "_shares": shares,
             "_fx": fx,
@@ -2582,15 +2809,26 @@ SECTOR_COST_NOTES = {
 
 # --- Company facade ---------------------------------------------------------
 
+# Point-in-time or per-period averages: adding four quarters of these together
+# produces a number that means nothing.
+NON_ADDITIVE_ITEMS = {"Basic Average Shares", "Diluted Average Shares", "Tax Rate For Calcs"}
+
+
 def ttm_from_quarters(df_q: pd.DataFrame) -> pd.DataFrame:
     """Trailing-twelve-month flow statement: the last four reported quarters
-    summed. Returned as a one-row frame stamped with the latest quarter end."""
-    if df_q is None or df_q.empty:
+    summed. Returned as a one-row frame stamped with the latest quarter end, or
+    empty when four consecutive quarters are not available, because three
+    quarters labelled "trailing twelve months" is simply a wrong number."""
+    if df_q is None or len(df_q) < 4:
         return pd.DataFrame()
     tail = df_q.tail(4)
-    if tail.empty:
+    span = (pd.Timestamp(tail.index[-1]) - pd.Timestamp(tail.index[0])).days
+    if not 250 <= span <= 300:
         return pd.DataFrame()
-    return pd.DataFrame([tail.sum(min_count=1)], index=[tail.index[-1]])
+    row = tail.sum(min_count=4)
+    for name in NON_ADDITIVE_ITEMS & set(tail.columns):
+        row[name] = tail[name].iloc[-1]
+    return pd.DataFrame([row], index=[tail.index[-1]])
 
 
 # The metrics a healthy quote response carries. When most of them are absent the
@@ -2607,6 +2845,36 @@ FAST_INFO_MAP = {
     "fiftyDayAverage": "fifty_day_average",
     "twoHundredDayAverage": "two_hundred_day_average",
 }
+
+
+# Share counts and rates live in the statements alongside monetary items;
+# multiplying them by an FX rate (as the previous version did wholesale) turns a
+# share count into nonsense. These columns are left untouched on conversion.
+NON_CURRENCY_ITEMS = {
+    "Basic Average Shares", "Diluted Average Shares", "Share Issued",
+    "Ordinary Shares Number", "Treasury Shares Number", "Tax Rate For Calcs",
+}
+
+
+def to_display(df: pd.DataFrame, rate: float) -> pd.DataFrame:
+    if df is None or df.empty or rate == 1.0:
+        return df
+    out = df.copy()
+    cols = [c for c in out.columns if c not in NON_CURRENCY_ITEMS]
+    out[cols] = out[cols] * rate
+    return out
+
+
+# Exchanges that quote shares in a hundredth of the currency: unit -> (major, scale).
+MINOR_UNITS = {"GBp": ("GBP", 0.01), "GBX": ("GBP", 0.01), "ZAc": ("ZAR", 0.01), "ILA": ("ILS", 0.01)}
+PRICE_FIELDS = ("currentPrice", "regularMarketPrice", "previousClose", "regularMarketPreviousClose", "open",
+                "regularMarketOpen", "dayLow", "dayHigh", "regularMarketDayLow", "regularMarketDayHigh",
+                "bid", "ask", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "fiftyDayAverage", "twoHundredDayAverage",
+                "targetMeanPrice", "targetMedianPrice", "targetHighPrice", "targetLowPrice")
+REPORTED_FIELDS = ("totalRevenue", "ebitda", "grossProfits", "netIncomeToCommon", "freeCashflow",
+                   "operatingCashflow", "totalDebt", "totalCash", "totalCashPerShare", "revenuePerShare")
+CROSS_CURRENCY_MULTIPLES = ("enterpriseValue", "enterpriseToRevenue", "enterpriseToEbitda",
+                            "priceToSalesTrailing12Months", "priceToBook", "bookValue")
 
 
 class Company:
@@ -2627,6 +2895,84 @@ class Company:
         self._fast = load_fast_info(self.ticker) if self.ticker else {}
         self.derived = set()
 
+    # -- currency ------------------------------------------------------------
+    # Three units can be in play for one company: the unit its shares are quoted
+    # in (London quotes pence), that currency's major unit, in which Yahoo gives
+    # market value, and the currency it reports its accounts in (an ADR trades in
+    # dollars and files in its home currency). Everything leaving this class is
+    # in the major unit of the trading currency, so price, market value and
+    # statements can be divided by one another.
+    @cached_property
+    def quote_unit(self):
+        return self._raw.get("currency") or self._fast.get("currency") or "USD"
+
+    @cached_property
+    def price_scale(self):
+        return MINOR_UNITS.get(self.quote_unit, (None, 1.0))[1]
+
+    @cached_property
+    def currency(self):
+        return MINOR_UNITS.get(self.quote_unit, (self.quote_unit, 1.0))[0]
+
+    @cached_property
+    def reporting_currency(self):
+        reported = self._raw.get("financialCurrency") or statement_currency(self.ticker) or self.currency
+        return MINOR_UNITS.get(reported, (reported, 1.0))[0]
+
+    @cached_property
+    def statement_fx(self):
+        """Rate from the reporting to the trading currency; None if unavailable."""
+        return load_fx(self.reporting_currency, self.currency)
+
+    def _statements(self, quarterly):
+        frames = load_statements(self.ticker, quarterly=quarterly)
+        rate = self.statement_fx
+        if rate in (None, 1.0):
+            return frames
+        return {key: to_display(frame, rate) for key, frame in frames.items()}
+
+    def _align_units(self, merged: dict) -> dict:
+        """Restates the quote response in one unit. Yahoo computes its
+        enterprise and book multiples across mismatched currencies for these
+        listings, so those are recomputed rather than converted."""
+        if self.price_scale != 1.0:
+            if "marketCap" in self.derived:   # the lightweight endpoint's is shares x pence
+                merged["marketCap"] *= self.price_scale
+            for key in PRICE_FIELDS:
+                if _isnum(merged.get(key)):
+                    merged[key] = merged[key] * self.price_scale
+            price = pick(merged, "currentPrice", "regularMarketPrice", "previousClose")
+            for ratio, eps_key in (("trailingPE", "trailingEps"), ("forwardPE", "forwardEps")):
+                merged[ratio] = _earnings_multiple(merged.get(ratio), price, merged.get(eps_key))
+        if self.reporting_currency == self.currency and self.price_scale == 1.0:
+            return merged
+        rate = self.statement_fx
+        if rate is None:
+            for key in CROSS_CURRENCY_MULTIPLES:
+                merged.pop(key, None)
+            return merged
+        for key in REPORTED_FIELDS:
+            if _isnum(merged.get(key)):
+                merged[key] = merged[key] * rate
+        mcap, revenue, ebitda = merged.get("marketCap"), merged.get("totalRevenue"), merged.get("ebitda")
+        equity = None
+        if not self.annual["bs"].empty and "Stockholders Equity" in self.annual["bs"].columns:
+            series = self.annual["bs"]["Stockholders Equity"].dropna()
+            equity = float(series.iloc[-1]) if not series.empty else None
+        for key in CROSS_CURRENCY_MULTIPLES:
+            merged.pop(key, None)
+        if _isnum(mcap):
+            ev = mcap + _num(merged.get("totalDebt"), 0.0) - _num(merged.get("totalCash"), 0.0)
+            shares = merged.get("sharesOutstanding")
+            for key, value in {"enterpriseValue": ev, "enterpriseToRevenue": safe_div(ev, revenue),
+                               "enterpriseToEbitda": safe_div(ev, ebitda),
+                               "priceToSalesTrailing12Months": safe_div(mcap, revenue),
+                               "priceToBook": safe_div(mcap, equity),
+                               "bookValue": safe_div(equity, shares)}.items():
+                if _isnum(value):
+                    merged[key] = value
+        return merged
+
     # -- quote assembly ------------------------------------------------------
     def _base_price(self):
         """Price without touching `info`, so the enrichment below can use it
@@ -2636,8 +2982,8 @@ class Company:
                         "last_price", "previous_close"):
                 v = source.get(key)
                 if _isnum(v) and v > 0:
-                    return float(v)
-        h = load_history(self.ticker, "5d", "1d")
+                    return float(v) * self.price_scale
+        h = self.history("5d", "1d")
         if not h.empty and "Close" in h:
             series = h["Close"].dropna()
             if not series.empty:
@@ -2647,7 +2993,7 @@ class Company:
             series = backup["Close"].dropna()
             if not series.empty:
                 note_source("price", "Stooq")
-                return float(series.iloc[-1])
+                return float(series.iloc[-1]) * self.price_scale
         return None
 
     @cached_property
@@ -2657,8 +3003,8 @@ class Company:
             if not _isnum(merged.get(key)) and _isnum(self._fast.get(fast_key)):
                 merged[key] = float(self._fast[fast_key])
                 self.derived.add(key)
-        if not merged.get("currency") and self._fast.get("currency"):
-            merged["currency"] = self._fast["currency"]
+        merged = self._align_units(merged)
+        merged["currency"] = self.currency
         self.quote_fields = sum(1 for k in QUOTE_METRICS if _isnum(merged.get(k)))
         if self.quote_fields < 6:
             merged = self._rebuild_from_statements(merged)
@@ -2767,10 +3113,6 @@ class Company:
         return self.info.get("longName") or self.info.get("shortName") or self.ticker
 
     @property
-    def currency(self):
-        return self.info.get("currency", "USD")
-
-    @property
     def sector(self):
         return self.info.get("sector") or Fmt.NA
 
@@ -2781,11 +3123,11 @@ class Company:
     # -- statements ----------------------------------------------------------
     @cached_property
     def annual(self):
-        return load_statements(self.ticker, quarterly=False)
+        return self._statements(quarterly=False)
 
     @cached_property
     def quarterly(self):
-        return load_statements(self.ticker, quarterly=True)
+        return self._statements(quarterly=True)
 
     @property
     def inc(self):
@@ -2814,12 +3156,20 @@ class Company:
 
     # -- market data ---------------------------------------------------------
     @cached_property
+    def analyst(self):
+        data = dict(load_analyst(self.ticker))
+        if self.price_scale != 1.0:
+            data["price_targets"] = {k: v * self.price_scale if _isnum(v) else v
+                                     for k, v in (data.get("price_targets") or {}).items()}
+        return data
+
+    @cached_property
     def price(self):
         p = pick(self.info, "currentPrice", "regularMarketPrice", "previousClose")
         if _isnum(p):
             return float(p)
-        h = load_history(self.ticker, "5d", "1d")
-        if not h.empty and "Close" in h:
+        h = self.history("5d", "1d")
+        if not h.empty and "Close" in h and h["Close"].notna().any():
             return float(h["Close"].dropna().iloc[-1])
         return None
 
@@ -2857,7 +3207,11 @@ class Company:
         return 0.0
 
     def history(self, period="1y", interval="1d"):
-        return load_history(self.ticker, period, interval)
+        h = load_history(self.ticker, period, interval)
+        if self.price_scale == 1.0 or h.empty:
+            return h
+        cols = [c for c in ("Open", "High", "Low", "Close", "Adj Close", "Dividends") if c in h.columns]
+        return h.assign(**{c: h[c] * self.price_scale for c in cols})
 
     @property
     def ok(self):
@@ -2967,6 +3321,15 @@ class Indicators:
         return df
 
 
+def share_count(bs: pd.DataFrame) -> pd.Series:
+    """Shares per balance sheet date. The filings carry shares outstanding but
+    not shares issued, so whichever is present is used, never a mix."""
+    for name in ("Ordinary Shares Number", "Share Issued"):
+        if isinstance(bs, pd.DataFrame) and name in bs.columns and bs[name].notna().any():
+            return bs[name]
+    return pd.Series(np.nan, index=bs.index if isinstance(bs, pd.DataFrame) else None, dtype="float64")
+
+
 class Scoring:
     @staticmethod
     def altman_z(bs_row, inc_row, mcap):
@@ -2978,10 +3341,15 @@ class Scoring:
             tl = bs_row.get("Total Liabilities Net Minority Interest")
             if not _isnum(ta) or ta <= 0 or not _isnum(tl) or tl <= 0:
                 return None
-            wc = (bs_row.get("Current Assets") or 0) - (bs_row.get("Current Liabilities") or 0)
-            re_ = bs_row.get("Retained Earnings") or 0
-            ebit = inc_row.get("EBIT") or inc_row.get("Operating Income") or 0
-            sales = inc_row.get("Total Revenue") or 0
+            ebit = inc_row.get("EBIT") if _isnum(inc_row.get("EBIT")) else inc_row.get("Operating Income")
+            sales = inc_row.get("Total Revenue")
+            ca, cl = bs_row.get("Current Assets"), bs_row.get("Current Liabilities")
+            # Banks and insurers report neither current items nor operating
+            # profit; a Z-score with those terms at zero reads as distress.
+            if not all(_isnum(v) for v in (ca, cl, ebit, sales)):
+                return None
+            wc = ca - cl
+            re_ = _num(bs_row.get("Retained Earnings"), 0.0)
             if not _isnum(mcap) or mcap <= 0:
                 return None
             return float(1.2 * wc / ta + 1.4 * re_ / ta + 3.3 * ebit / ta + 0.6 * mcap / tl + 1.0 * sales / ta)
@@ -3007,13 +3375,13 @@ class Scoring:
             add("Improving return on assets", roa is not None and roa_prev is not None and roa > roa_prev,
                 f"{Fmt.as_pct(roa)} vs {Fmt.as_pct(roa_prev)}")
             add("Cash flow exceeds net income", _isnum(cfo) and _isnum(ni) and cfo > ni, "accrual quality")
-            lt, lt_prev = bs.get("Long Term Debt") or 0, bs_prev.get("Long Term Debt") or 0
+            lt, lt_prev = _num(bs.get("Long Term Debt"), 0.0), _num(bs_prev.get("Long Term Debt"), 0.0)
             add("Lower long-term debt", lt <= lt_prev, f"{Fmt.num(lt)} vs {Fmt.num(lt_prev)}")
             cr = safe_div(bs.get("Current Assets"), bs.get("Current Liabilities"))
             cr_prev = safe_div(bs_prev.get("Current Assets"), bs_prev.get("Current Liabilities"))
             add("Improving current ratio", cr is not None and cr_prev is not None and cr > cr_prev,
                 f"{Fmt.ratio(cr)} vs {Fmt.ratio(cr_prev)}")
-            sh, sh_prev = bs.get("Share Issued"), bs_prev.get("Share Issued")
+            sh, sh_prev = (share_count(pd.DataFrame([r])).iloc[0] for r in (bs, bs_prev))
             add("No share dilution", _isnum(sh) and _isnum(sh_prev) and sh <= sh_prev,
                 f"{Fmt.num(sh, 0)} vs {Fmt.num(sh_prev, 0)}")
             gm = safe_div(inc.get("Gross Profit"), inc.get("Total Revenue"))
@@ -3037,6 +3405,8 @@ class Valuation:
         be shown as a bridge rather than a single opaque number."""
         if not all(_isnum(x) for x in (fcf, g1, wacc, terminal_g, shares)) or not shares:
             return None
+        if fcf <= 0:
+            return None  # compounding a cash burn forever only yields a larger one
         if wacc <= terminal_g:
             wacc = terminal_g + 0.015  # keep the Gordon denominator positive
         flows, cur = [], float(fcf)
@@ -3276,19 +3646,15 @@ def load_portfolio_history(holdings: tuple, target_currency: str):
     closes.index = pd.to_datetime(closes.index).tz_localize(None)
 
     infos = dict(zip(tickers, parallel_map(_fetch_info, tickers)))
-    fx_map = {}
-    for t in tickers:
-        cur = (infos.get(t) or {}).get("currency", "USD")
-        if cur not in fx_map:
-            fx_map[cur] = load_fx(cur, target_currency) or 1.0
+    fx_map = {t: load_fx((infos.get(t) or {}).get("currency") or "USD", target_currency) for t in tickers}
 
     per_ticker = pd.DataFrame(0.0, index=closes.index, columns=list(tickers))
     flows_market = pd.Series(0.0, index=closes.index)
     flows_cash = pd.Series(0.0, index=closes.index)
     for ticker, shares, cost, bought in holdings:
-        if ticker not in closes.columns:
+        rate = fx_map[ticker]
+        if ticker not in closes.columns or not rate:
             continue
-        rate = fx_map.get((infos.get(ticker) or {}).get("currency", "USD"), 1.0)
         pos = closes.index.searchsorted(pd.Timestamp(bought))
         buy_day = closes.index[min(pos, len(closes.index) - 1)]
         entry_price = float(closes.loc[buy_day, ticker])
@@ -3350,7 +3716,7 @@ def build_scorecard(co: Company, extras: dict) -> dict:
         ("FCF yield", Fmt.as_pct(fcf_yield), scale((fcf_yield or 0) * 100 if fcf_yield is not None else None, 0, 8)),
         ("Trailing P/E", Fmt.ratio(pe), (scale(pe, 45, 10) if _isnum(pe) and pe > 0 else (10.0 if _isnum(pe) else None))),
         ("PEG", Fmt.ratio(peg), scale(peg, 3.0, 0.8) if _isnum(peg) and peg > 0 else None),
-        ("EV/EBITDA", Fmt.ratio(i.get("enterpriseToEbitda")), scale(i.get("enterpriseToEbitda"), 25, 6)),
+        ("EV/EBITDA", Fmt.ratio(i.get("enterpriseToEbitda")), scale(positive(i.get("enterpriseToEbitda")), 25, 6)),
     ]))
 
     pillars.append(Pillar("Profitability", 0.20, [
@@ -3361,19 +3727,21 @@ def build_scorecard(co: Company, extras: dict) -> dict:
     ]))
 
     de = de_as_ratio(i.get("debtToEquity"))
-    nd_ebitda = safe_div(co.net_debt, i.get("ebitda"))
+    nd_ebitda = debt_multiple(co.net_debt, i.get("ebitda"))
+    stranded = debt_without_earnings(co.net_debt, i.get("ebitda"))
     pillars.append(Pillar("Financial health", 0.20, [
         ("Current ratio", Fmt.ratio(i.get("currentRatio")), scale(i.get("currentRatio"), 0.8, 2.5)),
-        ("Debt / equity", Fmt.ratio(de), scale(de, 2.5, 0.2)),
-        ("Net debt / EBITDA", Fmt.ratio(nd_ebitda), scale(nd_ebitda, 4.0, 0.0)),
+        ("Debt / equity", Fmt.ratio(de), 0.0 if _isnum(de) and de < 0 else scale(de, 2.5, 0.2)),
+        ("Net debt / EBITDA", "negative EBITDA" if stranded else Fmt.ratio(nd_ebitda),
+         0.0 if stranded else scale(nd_ebitda, 4.0, 0.0)),
         ("Altman Z", Fmt.ratio(extras.get("z_score"), suffix=""), scale(extras.get("z_score"), 1.1, 3.5)),
         ("Interest cover", Fmt.ratio(extras.get("interest_cover")), scale(extras.get("interest_cover"), 1.0, 12.0)),
     ]))
 
     pillars.append(Pillar("Growth", 0.20, [
-        ("Revenue CAGR (3y)", Fmt.as_pct(extras.get("rev_cagr")), scale((extras.get("rev_cagr") or 0) * 100 if extras.get("rev_cagr") is not None else None, 0, 20)),
+        (f"Revenue CAGR ({extras.get('rev_cagr_years') or 0}y)", Fmt.as_pct(extras.get("rev_cagr")), scale((extras.get("rev_cagr") or 0) * 100 if extras.get("rev_cagr") is not None else None, 0, 20)),
         ("Earnings growth", Fmt.as_pct(i.get("earningsGrowth")), scale((i.get("earningsGrowth") or 0) * 100 if _isnum(i.get("earningsGrowth")) else None, -10, 25)),
-        ("FCF CAGR (3y)", Fmt.as_pct(extras.get("fcf_cagr")), scale((extras.get("fcf_cagr") or 0) * 100 if extras.get("fcf_cagr") is not None else None, -5, 15)),
+        (f"FCF CAGR ({extras.get('fcf_cagr_years') or 0}y)", Fmt.as_pct(extras.get("fcf_cagr")), scale((extras.get("fcf_cagr") or 0) * 100 if extras.get("fcf_cagr") is not None else None, -5, 15)),
     ]))
 
     pillars.append(Pillar("Momentum & quality", 0.15, [
@@ -3429,9 +3797,11 @@ def quality_flags(co: Company, extras: dict) -> list:
     add("Interest cover", "na" if ic is None else ("pass" if ic >= 5 else "warn" if ic >= 2 else "fail"),
         Fmt.ratio(ic), "Operating profit over interest expense. Below about 2x leaves little room if earnings fall.")
 
-    nde = safe_div(co.net_debt, i.get("ebitda"))
-    add("Net debt / EBITDA", "na" if nde is None else ("pass" if nde <= 2 else "warn" if nde <= 3.5 else "fail"),
-        Fmt.ratio(nde), "Leverage relative to cash earnings. Above roughly 3.5x is where refinancing risk starts to matter.")
+    nde = debt_multiple(co.net_debt, i.get("ebitda"))
+    stranded = debt_without_earnings(co.net_debt, i.get("ebitda"))
+    add("Net debt / EBITDA", "fail" if stranded else "na" if nde is None
+        else ("pass" if nde <= 2 else "warn" if nde <= 3.5 else "fail"),
+        "negative EBITDA" if stranded else Fmt.ratio(nde), "Leverage relative to cash earnings. Above roughly 3.5x is where refinancing risk starts to matter.")
 
     fcf = co.base_fcf
     add("Free cash flow", "na" if fcf is None else ("pass" if fcf > 0 else "fail"), Fmt.num(fcf),
@@ -3450,15 +3820,11 @@ def compute_extras(co: Company) -> dict:
     i = co.info
 
     if not inc.empty and "Total Revenue" in inc.columns:
-        rev = inc["Total Revenue"].dropna()
-        if len(rev) >= 2:
-            e["rev_cagr"] = cagr(rev.iloc[0], rev.iloc[-1], len(rev) - 1)
+        e["rev_cagr"], e["rev_cagr_years"] = series_cagr(inc["Total Revenue"])
     if not cf.empty:
         fcf_col = cf["Free Cash Flow"] if "Free Cash Flow" in cf.columns else None
         if fcf_col is not None:
-            s = fcf_col.dropna()
-            if len(s) >= 2 and s.iloc[0] > 0:
-                e["fcf_cagr"] = cagr(s.iloc[0], s.iloc[-1], len(s) - 1)
+            e["fcf_cagr"], e["fcf_cagr_years"] = series_cagr(fcf_col)
         ocf = cf["Operating Cash Flow"].iloc[-1] if "Operating Cash Flow" in cf.columns else None
         ni = inc["Net Income"].iloc[-1] if not inc.empty and "Net Income" in inc.columns else None
         e["cash_conversion"] = safe_div(ocf, ni) if _isnum(ni) and ni > 0 else None
@@ -3486,8 +3852,8 @@ def compute_extras(co: Company) -> dict:
                 if _isnum(rev_g) and _isnum(ar_g):
                     e["receivable_gap"] = float(ar_g - rev_g)
 
-    if not bs.empty and "Share Issued" in bs.columns and len(bs) >= 2:
-        sh = bs["Share Issued"].dropna()
+    if len(bs) >= 2:
+        sh = share_count(bs).dropna()
         if len(sh) >= 2 and sh.iloc[-2]:
             e["dilution"] = float(sh.iloc[-1] / sh.iloc[-2] - 1)
 
@@ -3518,7 +3884,6 @@ def compute_extras(co: Company) -> dict:
 # runs clean on both, instead of emitting a deprecation warning per widget.
 def _fill(fn):
     try:
-        import inspect
         return {"width": "stretch"} if "width" in inspect.signature(fn).parameters \
             else {"use_container_width": True}
     except Exception:
@@ -3526,6 +3891,9 @@ def _fill(fn):
 
 
 FILL_DF = _fill(st.dataframe)
+# Newer Streamlit prints "None" in empty cells, over the top of a Styler's na_rep,
+# unless told otherwise.
+EMPTY_CELL = {"placeholder": Fmt.NA} if "placeholder" in inspect.signature(st.dataframe).parameters else {}
 FILL_CHART = {**_fill(st.plotly_chart), "theme": None}
 FILL_BTN = _fill(st.button)
 FILL_DL = _fill(st.download_button)
@@ -3627,7 +3995,7 @@ class Report:
         """
         head = (f"<!doctype html><html><head><meta charset='utf-8'><title>{meta['title']}</title>"
                 f"<style>{css}</style>"
-                "<script src='https://cdn.plot.ly/plotly-2.35.2.min.js'></script></head><body>")
+                f"<script src='https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js'></script></head><body>")
         out = [head, f"<h1>{meta['title']}</h1>",
                f"<div class='sub'>{meta['subtitle']}</div>"]
         for b in self.blocks:
@@ -3648,7 +4016,7 @@ class Report:
                 out.append(b["html"])
                 out.append(f"<div class='cap'><span class='capn'>Figure {b['num']}</span>"
                            f"<b>{b['title']}</b>. {b.get('what', '')}"
-                           f"<div class='exp'>{b.get('how', '')}</div></div>")
+                           f"<div class='exp'>{md_inline(b.get('how', ''))}</div></div>")
             elif k == "table":
                 out.append(f"<div class='cap'><b>Table {b['num']}</b>. {b['title']}</div>")
                 out.append(b["html"])
@@ -3755,15 +4123,22 @@ def figure(fig, title, what, how, why=None, height=None, data=None, record=True)
         REPORT.add("figure", num=num, title=title, what=what, how=how, html=chart_html)
 
 
-def table(df, title, what=None, formats=None, height=None, record=True, highlight=None, color_cols=None):
+def table(df, title, what=None, formats=None, height=None, record=True, highlight=None, color_cols=None,
+          row_formats=None, strong_rows=()):
     """A dataframe with a numbered caption, consistent number formatting and a
-    CSV export, so tables are first-class report objects too."""
+    CSV export, so tables are first-class report objects too. `row_formats` is
+    for statements, where the unit changes by row rather than by column:
+    [(row, format, columns)]."""
     num = REPORT.next_figure() if record else ""
     st.markdown(f"<div class='figcap-line' style='margin-bottom:5px'>"
                 f"<span class='figcap-num'>Table {num}</span>"
                 f"<span class='figcap-title'>{title}.</span> {what or ''}</div>", unsafe_allow_html=True)
     df_clean = df.where(pd.notna(df), np.nan)
     styled = df_clean.style.format(formats, na_rep=Fmt.NA) if formats else df_clean.style.format(na_rep=Fmt.NA)
+    for name, fmt, cols in row_formats or ():
+        styled = styled.format(fmt, subset=pd.IndexSlice[[name], cols], na_rep=Fmt.NA)
+    if strong_rows:
+        styled = styled.apply(lambda r: ["font-weight:700" if r.name in strong_rows else "" for _ in r], axis=1)
     if highlight is not None:
         styled = styled.apply(
             lambda s: [f"background-color:{T['neu_bg']};color:{T['neu_text']};font-weight:600"
@@ -3786,7 +4161,7 @@ def table(df, title, what=None, formats=None, height=None, record=True, highligh
                     styled = styled.applymap(_color_val, subset=valid_cols)
             except Exception:
                 pass
-    st.dataframe(styled, **({"height": height} if height else {}), **FILL_DF)
+    st.dataframe(styled, **({"height": height} if height else {}), **EMPTY_CELL, **FILL_DF)
     if record:
         table_html = ""
         if st.session_state.get("_export"):
@@ -4128,7 +4503,7 @@ def render_smart_nav(current_view: str, co: Company, extras: dict):
         if mod_name != current_view and mod_name in LABEL_BY_NAME and all(r[0] != mod_name for r in recs):
             recs.append((mod_name, reason))
 
-    nd_ebitda = safe_div(co.net_debt, i.get("ebitda"))
+    nd_ebitda = debt_multiple(co.net_debt, i.get("ebitda"))
     ic = extras.get("interest_cover")
     cc = extras.get("cash_conversion")
     dil = extras.get("dilution")
@@ -4492,8 +4867,12 @@ sym = CURRENCY_SYMBOLS.get(target_currency, target_currency + " ")
 # One line that always says what was applied, rather than falling silent when no
 # conversion happened — silence reads as a missing figure, not as "none needed".
 fx_source = load_fx_detail(native_currency, target_currency).get("source")
+filed_in = "" if co.reporting_currency == native_currency or not co.statement_fx else (
+    f" · accounts filed in <b>{co.reporting_currency}</b>, translated at today's rate of "
+    f"1 {native_currency} = {1 / co.statement_fx:,.2f} {co.reporting_currency} for every year")
 if native_currency == target_currency:
-    fx_line = (f"Reported and shown in <b>{native_currency}</b> — no conversion applied"
+    fx_line = (f"{'Quoted' if filed_in else 'Reported'} and shown in <b>{native_currency}</b>"
+               + ("" if filed_in else " — no conversion applied")
                + (f"; a live {currency_mode} rate was not available" if currency_mode != "Native" else ""))
 else:
     # Quote the direction that reads naturally: "1 USD = 25,400 VND" rather
@@ -4502,8 +4881,10 @@ else:
         rate_text = f"1 {target_currency} = {1 / fx:,.2f} {native_currency}"
     else:
         rate_text = f"1 {native_currency} = {fx:,.4f} {target_currency}"
-    fx_line = (f"Reported in <b>{native_currency}</b> · shown in <b>{target_currency}</b> at "
+    fx_line = (f"{'Quoted' if filed_in else 'Reported'} in <b>{native_currency}</b> · shown in <b>{target_currency}</b> at "
                f"<b>{rate_text}</b>" + (f" · via {fx_source}" if fx_source else ""))
+
+fx_line += filed_in
 
 extras = compute_extras(co)
 
@@ -4562,6 +4943,15 @@ if _isnum(hi52) and _isnum(lo52) and co.price:
 
 if fx_note:
     st.warning(fx_note)
+if not co.info.get("financialCurrency") and statement_currency(co.ticker) is None:
+    st.warning(f"The data provider did not say which currency {co.name} files its accounts in. They are shown as "
+               f"{native_currency}, which is wrong for most ADRs and some foreign listings. Reload in a few minutes "
+               f"before relying on any statement figure or valuation.")
+if co.statement_fx is None:
+    st.warning(f"{co.name} files its accounts in {co.reporting_currency} but trades in {native_currency}, and no "
+               f"exchange rate between the two was available. Statement figures below are still in "
+               f"{co.reporting_currency}, whatever currency is shown, so any valuation that sets them against the "
+               f"share price (DCF, yields, net debt) should not be used until the rate returns.")
 
 # Say plainly when the quote endpoint came back thin and the headline metrics
 # had to be rebuilt, rather than presenting computed figures as reported ones.
@@ -4583,30 +4973,18 @@ if co.derived:
 
 # --- Shared helpers for the modules ------------------------------------------
 
-# Share counts and rates live in the statements alongside monetary items;
-# multiplying them by an FX rate (as the previous version did wholesale) turns a
-# share count into nonsense. These columns are left untouched on conversion.
-NON_CURRENCY_ITEMS = {
-    "Basic Average Shares", "Diluted Average Shares", "Share Issued",
-    "Ordinary Shares Number", "Treasury Shares Number", "Tax Rate For Calcs",
-}
-
-
-def to_display(df: pd.DataFrame, rate: float) -> pd.DataFrame:
-    if df is None or df.empty or rate == 1.0:
-        return df
-    out = df.copy()
-    cols = [c for c in out.columns if c not in NON_CURRENCY_ITEMS]
-    out[cols] = out[cols] * rate
-    return out
-
-
 def year_labels(idx, basis="Annual"):
     """Categorical x-axis labels; keeps Plotly from inventing '2021.5' ticks."""
     try:
         if basis == "Quarterly":
             return [pd.Timestamp(d).strftime("%b %Y") for d in idx]
-        return [pd.Timestamp(d).strftime("FY%Y") for d in idx]
+        if basis == "TTM":
+            return [pd.Timestamp(d).strftime("TTM %b %Y") for d in idx]
+        labels = [f"FY{fiscal_year(d)}" for d in idx]
+        # A changed year end can put two periods in one year; tables need the
+        # labels to be distinct.
+        return labels if len(set(labels)) == len(labels) else \
+            [f"{name} ({pd.Timestamp(d):%b})" for name, d in zip(labels, idx)]
     except Exception:
         return [str(d)[:10] for d in idx]
 
@@ -4751,7 +5129,7 @@ Current ratio is {Fmt.ratio(info.get('currentRatio')) if _isnum(info.get('curren
     fcf_yield = safe_div(co.base_fcf, co.market_cap)
     div_facts = dividend_facts(info, co.price)
     div_y = div_facts["yield"]
-    nd_ebitda = safe_div(co.net_debt, info.get("ebitda"))
+    nd_ebitda = debt_multiple(co.net_debt, info.get("ebitda"))
     kpi_grid([
         {"label": "Market cap", "value": Fmt.money(conv(co.market_cap, fx), sym),
          "sub": f"Enterprise value {Fmt.money(conv(ev, fx), sym)}", "tone": "flat",
@@ -4954,7 +5332,7 @@ Across the {len(disp_df)} reported fiscal years, revenue compounded at **{Fmt.as
             else:
                 empty_state("No valuation multiples reported.", "Common for loss-making or thinly covered names.")
         with vc2:
-            analyst = load_analyst(co.ticker)
+            analyst = co.analyst
             targets = analyst.get("price_targets") or {}
             rec_label, rec_count, rec_score = consensus_from_recommendations(analyst.get("recommendations"))
 
@@ -5410,7 +5788,7 @@ elif view == "Key Statistics":
             if not year_ago.empty and _isnum(year_ago.iloc[-1]) and year_ago.iloc[-1] != 0:
                 change_52w = float(series.iloc[-1] / year_ago.iloc[-1] - 1)
     div = dividend_facts(info, co.price)
-    _analyst_cal = (load_analyst(co.ticker).get("calendar") or {}).get("Earnings Date")
+    _analyst_cal = (co.analyst.get("calendar") or {}).get("Earnings Date")
     _next_earn = (_analyst_cal[0] if isinstance(_analyst_cal, list) and _analyst_cal else
                   (None if isinstance(_analyst_cal, list) else _analyst_cal))
 
@@ -5572,7 +5950,7 @@ elif view == "Key Statistics":
 
 # ==============================================================================
 elif view == "Estimates & Revisions":
-    analyst = load_analyst(co.ticker)
+    analyst = co.analyst
     est_rev = analyst.get("revenue_estimate")
     est_eps = analyst.get("earnings_estimate")
     hist_eps = analyst.get("earnings_history")
@@ -6090,7 +6468,7 @@ elif view == "Financial Statements":
         st.stop()
 
     section(f"Reported financials — {basis} basis",
-            f"As-reported line items in {target_currency}"
+            f"{'Line items translated into' if filed_in else 'As-reported line items in'} {target_currency}"
             + (" (last four quarters summed for flow items)." if basis == "TTM" else ".")
             + " Use the view switch to move between absolute figures, common-size percentages and growth rates.")
 
@@ -6148,7 +6526,6 @@ elif view == "Financial Statements":
         if sub.empty:
             return
         fmt = "{:,.0f}"
-        extra_cols = []
         if stmt_view == "Common size" and base is not None:
             denom = base.reindex(sub.columns).replace(0, np.nan)
             sub = sub.div(denom, axis=1) * 100
@@ -6160,10 +6537,10 @@ elif view == "Financial Statements":
                 if industry.notna().any():
                     sub["Industry median"] = industry
                     sub["Gap (pp)"] = sub[latest_col] - industry
-                    extra_cols = ["Industry median", "Gap (pp)"]
         elif stmt_view == "Growth":
             ordered = sub[sorted(sub.columns)]
-            sub = (ordered.T.pct_change(fill_method=None).T * 100)[sorted(sub.columns, reverse=True)]
+            prior = ordered.shift(1, axis=1)
+            sub = ((ordered - prior) / prior.abs().replace(0, np.nan) * 100)[sorted(sub.columns, reverse=True)]
             fmt = "{:+,.1f}%"
         elif len(sub.columns) >= 2:
             latest, prev = sub.iloc[:, 0], sub.iloc[:, 1]
@@ -6194,33 +6571,121 @@ elif view == "Financial Statements":
 
         table(sub, title, what, formats=formats, color_cols=color_cols)
 
+    PERIOD_WORDS = {"Annual": ("fiscal year", "fiscal years"), "Quarterly": ("quarter", "quarters"),
+                    "TTM": ("trailing-year period", "trailing-year periods")}
+    PER_SHARE = ("Basic EPS", "Diluted EPS")
+    SUBTOTALS = ("Total Revenue", "Gross Profit", "Operating Income", "Pretax Income", "Net Income")
+
+    def income_table(df):
+        """The whole income statement as one table, read top to bottom, with the
+        margins under the profit line they belong to."""
+        layout = ["Total Revenue", "Cost Of Revenue", "Gross Profit", "Gross margin",
+                  "Research And Development", "Selling General And Administration", "Operating Expense",
+                  "Operating Income", "Operating margin", "EBITDA", "Net Interest Income", "Interest Expense",
+                  "Other Income Expense", "Pretax Income",
+                  "Tax Provision", "Net Income", "Net margin", "Basic EPS", "Diluted EPS",
+                  "Diluted Average Shares"]
+        margins = {"Gross margin": "Gross Profit", "Operating margin": "Operating Income",
+                   "Net margin": "Net Income"}
+        revenue = col(df, "Total Revenue")
+        frame = df.iloc[::-1]
+        ratio_rows, share_rows = [], [n for n in PER_SHARE if n in df.columns]
+        out = {}
+        for name in layout:
+            if name in margins:
+                profit = col(frame, margins[name])
+                if revenue is not None and profit is not None and stmt_view == "Reported":
+                    out[name] = profit / frame["Total Revenue"].replace(0, np.nan) * 100
+                    ratio_rows.append(name)
+            elif name in frame.columns and frame[name].notna().any():
+                out[name] = frame[name]
+        if not out:   # an unusual filer: show what it reports rather than nothing
+            out = {c: frame[c] for c in frame.columns}
+        sub_ = pd.DataFrame(out).T
+        labels = year_labels(sub_.columns, basis)
+        sub_.columns = labels
+        n = len(labels)
+        title = f"Income statement, {n} {PERIOD_WORDS[basis][n != 1]}"
+
+        if stmt_view == "Common size" and revenue is not None:
+            keep = [r for r in sub_.index if r not in PER_SHARE and r != "Diluted Average Shares"]
+            sub_ = sub_.loc[keep].div(sub_.loc["Total Revenue"].replace(0, np.nan), axis=1) * 100
+            formats = {c: "{:,.1f}%" for c in labels}
+            if not bench["income"].empty and bench["income"].reindex(keep).notna().any():
+                sub_["Industry median"] = bench["income"].reindex(keep)
+                sub_["Gap (pp)"] = sub_[labels[0]] - sub_["Industry median"]
+                formats |= {"Industry median": "{:,.1f}%", "Gap (pp)": "{:+,.1f}"}
+            table(sub_, title, "Every line as a share of that period's revenue.", formats=formats,
+                  height=37 + 35 * len(sub_), strong_rows=SUBTOTALS)
+        elif stmt_view == "Growth":
+            if n < 2:
+                empty_state("Growth needs at least two periods.")
+                return
+            prior = sub_.shift(-1, axis=1)
+            growth = ((sub_ - prior) / prior.abs().replace(0, np.nan) * 100)[labels[:-1]]
+            table(growth, f"Income statement growth, {n - 1} {PERIOD_WORDS[basis][n != 2]}",
+                  "Change on the period before. The earliest period has nothing to compare with, so it is left out.",
+                  formats={c: "{:+,.1f}%" for c in growth.columns}, height=37 + 35 * len(growth),
+                  strong_rows=SUBTOTALS, color_cols=list(growth.columns))
+        else:
+            peak = float(np.nanmax(np.abs(sub_.drop(index=ratio_rows + share_rows).to_numpy(dtype=float))))
+            unit, word = (1e6, "millions") if peak >= 1e8 else (1e3, "thousands") if peak >= 1e5 else (1.0, "units")
+            money_rows = [r for r in sub_.index if r not in ratio_rows + share_rows]
+            sub_.loc[money_rows] = sub_.loc[money_rows] / unit
+            row_formats = [(r, "{:,.1f}%", labels) for r in ratio_rows]
+            row_formats += [(r, "{:,.2f}", labels) for r in share_rows]
+            formats = {c: "{:,.0f}" for c in labels}
+            if n >= 2:
+                a, b = sub_[labels[0]], sub_[labels[1]]
+                # A percentage between a loss and a profit says nothing.
+                change = ((a - b) / b.abs() * 100).where((b != 0) & (a * b >= 0))
+                change.loc[ratio_rows] = (a - b).loc[ratio_rows]
+                sub_["Latest change"] = change
+                formats["Latest change"] = "{:+,.1f}%"
+                row_formats += [(r, "{:+,.1f} pp", ["Latest change"]) for r in ratio_rows]
+            table(sub_, title,
+                  f"{target_currency} {word}, except per-share figures and margins. Newest period first."
+                  + (" Latest change compares the two newest periods." if n >= 2 else ""),
+                  formats=formats, row_formats=row_formats, strong_rows=SUBTOTALS, height=37 + 35 * len(sub_))
+
+        if basis == "Annual" and n < ANNUAL_YEARS_SHOWN:
+            st.caption(f"{n} of {ANNUAL_YEARS_SHOWN} years are available. {DATA_SOURCE} carries four fiscal years; "
+                       + ("the fifth is read from SEC EDGAR, which did not answer or holds no earlier year for this "
+                          "company." if "." not in co.ticker else
+                          "the fifth comes from SEC EDGAR, which covers US-listed companies only."))
+
     t_inc, t_bs, t_cf, t_guide = st.tabs(["Income statement", "Balance sheet", "Cash flow",
                                           "Line by line"])
 
     with t_inc:
         if inc_d.empty:
-            empty_state("No income statement on this basis.")
+            empty_state(f"No {basis.lower()} income statement came back for {co.ticker}.",
+                        "Trailing twelve months needs four consecutive quarters. Switch the statement basis to "
+                        "Annual in the sidebar." if basis == "TTM" else
+                        "The provider is probably limiting requests from this server. The app tries again every two "
+                        "minutes; Refresh market data in the sidebar tries now. Details are under Data provenance "
+                        "at the foot of the page.")
         else:
-            rev_base = col(inc_d, "Total Revenue")
-            left, right = st.columns([1.5, 1])
+            income_table(inc_d)
+            left, right = st.columns(2)
             with left:
-                statement_table(inc_d, ["Total Revenue", "Cost Of Revenue", "Gross Profit"],
-                                "Revenue and gross profit",
-                                "What the company sold and what it kept after the direct cost of selling it.",
-                                base=rev_base, bench_key="income")
-                statement_table(inc_d, ["Operating Expense", "Research And Development",
-                                        "Selling General And Administration", "Operating Income"],
-                                "Operating costs and operating profit",
-                                "The overhead layer between gross profit and profit from operations.",
-                                base=rev_base, bench_key="income")
-                statement_table(inc_d, ["Net Non Operating Interest Income Expense", "Interest Expense",
-                                        "Other Income Expense", "Pretax Income", "Tax Provision",
-                                        "Net Income", "Basic EPS", "Diluted EPS"],
-                                "Below the operating line",
-                                "Financing costs, tax, and what finally reaches shareholders.",
-                                base=rev_base, bench_key="income")
+                lines = [(n, c) for n, c in (("Total Revenue", T["faint"]), ("Operating Income", T["warning"]),
+                                             ("Net Income", T["success"])) if n in inc_d.columns]
+                figt = go.Figure([go.Bar(x=year_labels(inc_d.index, basis), y=inc_d[n], name=n, marker_color=c)
+                                  for n, c in lines])
+                figt.update_layout(barmode="group")
+                figt.update_xaxes(type="category")
+                figt.update_yaxes(title_text=sym)
+                style_fig(figt, height=430)
+                figure(figt, f"Revenue and profit, {len(inc_d)} {PERIOD_WORDS[basis][len(inc_d) != 1]}",
+                       "Sales, profit from operations and net income side by side for every period reported.",
+                       "Compare how the three bars grow. Profit bars growing **faster** than the revenue bar mean "
+                       "margins are widening; revenue growing alone means the extra sales are not reaching "
+                       "shareholders.",
+                       "Five years covers a full budget cycle for most businesses, which is long enough to tell a "
+                       "trend from one good year.",
+                       data=inc_d[[n for n, _ in lines]])
             with right:
-                years = [pd.Timestamp(d) for d in inc_d.index]
                 labels = year_labels(inc_d.index, basis)
                 pick_label = st.selectbox("Bridge period", list(reversed(labels)), key="bridge_year")
                 row = inc_d.iloc[labels.index(pick_label)]
@@ -6428,7 +6893,8 @@ Operating cash flow of **{Fmt.money(_ocf_l, sym)}** minus capital spending of **
                 if series.empty:
                     continue
                 val = float(series.iloc[-1])
-                share = safe_div(val, base_latest) if base_latest else None
+                per_share = name in PER_SHARE
+                share = safe_div(val, base_latest) if base_latest and not per_share else None
                 yoy = (val / float(series.iloc[-2]) - 1) if len(series) >= 2 and series.iloc[-2] else None
                 growth = cagr(float(series.iloc[0]), val, len(series) - 1) if len(series) >= 3 and series.iloc[0] > 0 else None
                 ind = None
@@ -6652,7 +7118,7 @@ The company holds a net **{'debt' if net_pos >= 0 else 'cash'}** position of {Fm
 - {net_debt_comment}
 - Free cash flow of {Fmt.money(l_fcf, sym)} covers the {Fmt.money(div_paid + buyback, sym)} returned to
 shareholders {'comfortably' if (l_fcf or 0) > (div_paid + buyback) * 1.2 else 'only just' if (l_fcf or 0) >= (div_paid + buyback) else 'not at all — the shortfall is being financed'}.
-- Cross-check the leverage read against Net debt / EBITDA of {Fmt.ratio(safe_div(co.net_debt, info.get('ebitda')))}
+- Cross-check the leverage read against Net debt / EBITDA of {Fmt.ratio(debt_multiple(co.net_debt, info.get('ebitda')))}
 in **08. Solvency & Debt** before drawing a conclusion.
 """, tone="warn" if net_pos > 0 and (l_fcf or 0) < (div_paid + buyback) else "neu")
 
@@ -6873,9 +7339,9 @@ elif view == "Solvency & Debt":
         {"label": "Total debt", "value": Fmt.money(total_debt, sym),
          "sub": f"Cash {Fmt.money(cash, sym)} · net debt {Fmt.money(net_debt_v, sym)}",
          "tone": "flat"},
-        {"label": "Net debt / EBITDA", "value": Fmt.ratio(safe_div(net_debt_v, ebitda_v)),
+        {"label": "Net debt / EBITDA", "value": Fmt.ratio(debt_multiple(net_debt_v, ebitda_v)),
          "sub": "Years of cash earnings to repay net borrowings",
-         "tone": tone_for(safe_div(net_debt_v, ebitda_v), 2, 4, higher_better=False),
+         "tone": tone_for(debt_multiple(net_debt_v, ebitda_v), 2, 4, higher_better=False),
          "help": "Above roughly 3.5x is where lenders start attaching conditions and refinancing gets harder."},
         {"label": "Interest cover", "value": Fmt.ratio(cover),
          "sub": f"Operating profit {Fmt.money(ebit_v, sym)} against interest {Fmt.money(interest_v, sym)}",
@@ -6982,7 +7448,7 @@ elif view == "Dilution & Owner Earnings":
     if shares_series is None:
         shares_series = col(inc_d, "Basic Average Shares")
     if shares_series is None:
-        shares_series = col(bs_d, "Share Issued")
+        shares_series = share_count(bs_d) if not bs_d.empty else None
     sbc_series = col(cf_d, "Stock Based Compensation")
     ocf_series = col(cf_d, "Operating Cash Flow")
     fcf_series = col(cf_d, "Free Cash Flow")
@@ -7252,7 +7718,7 @@ and makes you argue with an assumption instead.
             ]
             rows, weighted = [], 0.0
             for name, gg, ww, tt, prob in scen_defs:
-                r = Valuation.dcf(base_fcf, gg, years1, g2, ww, tt, net_debt_disp, shares)
+                r = Valuation.dcf(base_fcf, gg, years1, (gg + tt) / 2, ww, tt, net_debt_disp, shares)
                 if not r:
                     continue
                 fv = r["fair_value"]
@@ -7809,10 +8275,10 @@ elif view == "Price & Capital Dynamics":
     with st.expander("How to read this figure", expanded=st.session_state.explain_open):
         st.markdown("""
 <div class='exp-block'>
-<div class='exp-row'><div class='exp-key'>How to read</div><div>The two lines normally move together, because
-market capitalisation is simply price multiplied by the share count. <b>Where they diverge, the share count
-changed</b> — a buyback pulls market cap below price, an issuance or stock-funded acquisition pushes it above.
-That divergence is often the most informative thing on the chart.</div></div>
+<div class='exp-row'><div class='exp-key'>How to read</div><div>The two lines move together by construction, because
+market capitalisation here is each day's price multiplied by <b>today's</b> share count. The dotted line puts
+the price move in terms of company value; it does not show the effect of past buybacks or issuance. For that, see
+<b>Dilution &amp; Owner Earnings</b>, which uses the share count from each year's balance sheet.</div></div>
 <div class='exp-row'><div class='exp-key'>Why it matters</div><div>Per-share performance and company-level
 performance are different questions. A company can grow while its shares stagnate if the growth was bought
 with equity.</div></div>
@@ -8252,9 +8718,20 @@ elif view == "Compare Companies":
     else:
         start_date = (datetime.now() - timedelta(days=start)).date()
     with st.spinner("Loading price history…"):
-        closes = load_batch_close(tuple(cmp_df.index), start_date, datetime.now().date())
+        year_ago = datetime.now().date() - timedelta(days=365)
+        closes_all = load_batch_close(tuple(cmp_df.index), min(start_date, year_ago - timedelta(days=7)),
+                                      datetime.now().date())
 
-    returns_12m = {}
+    # Momentum is always twelve months, whatever period the chart shows.
+    returns_12m, closes = {}, closes_all
+    if not closes_all.empty:
+        dates = pd.to_datetime(closes_all.index).tz_localize(None)
+        closes = closes_all[dates >= pd.Timestamp(start_date)]
+        for t in closes_all.columns:
+            before = closes_all.loc[dates <= pd.Timestamp(year_ago), t].dropna()
+            now = closes_all[t].dropna()
+            if not before.empty and before.iloc[-1] > 0:
+                returns_12m[t] = float(now.iloc[-1] / before.iloc[-1] - 1)
     if not closes.empty:
         rebased = closes.dropna(how="all").ffill()
         if not rebased.empty:
@@ -8267,7 +8744,6 @@ elif view == "Compare Companies":
             series = rebased[t].dropna()
             if series.empty:
                 continue
-            returns_12m[t] = float(series.iloc[-1] / 100 - 1)
             figc.add_trace(go.Scatter(x=series.index, y=series, name=t, mode="lines",
                                       line=dict(width=3 if t == co.ticker else 1.8)))
         figc.add_hline(y=100, line_dash="dot", line_color=T["faint"])
@@ -8302,7 +8778,7 @@ elif view == "Compare Companies":
     prof = pd.DataFrame(index=cmp_df.index)
     prof["Value"] = [np.nanmean([v for v in (
         scale(r.get("FCF Yield (%)"), 0, 8), scale(r.get("P/E"), 45, 10),
-        scale(r.get("EV/EBITDA"), 25, 6), scale(r.get("P/B"), 8, 1)) if v is not None] or [np.nan])
+        scale(r.get("EV/EBITDA"), 25, 6), scale(positive(r.get("P/B")), 8, 1)) if v is not None] or [np.nan])
         for _, r in cmp_df.iterrows()]
     prof["Profitability"] = [np.nanmean([v for v in (
         scale(r.get("Op Margin (%)"), 0, 30), scale(r.get("ROE (%)"), 0, 25)) if v is not None] or [np.nan])
@@ -8450,9 +8926,16 @@ elif view == "Investment Simulator":
     final = float(value.iloc[-1])
     years = max((window.index[-1] - window.index[0]).days / 365.25, 1e-9)
     total_return = final / invested - 1
-    annualised = cagr(invested, final, years)
-    peak = value.cummax()
-    worst_dd = float((value / peak - 1).min())
+    if monthly > 0:
+        # Later contributions had less time to grow, so the rate has to come
+        # from the dated cash flows, not from first-day-to-last-day growth.
+        paid_in = cost_path.diff().fillna(cost_path.iloc[0])
+        annualised = xirr([(d, -a) for d, a in paid_in[paid_in > 0].items()] + [(value.index[-1], final)])
+    else:
+        annualised = cagr(invested, final, years)
+    # Measured on the holding, not the balance: money paid in on the way down
+    # would otherwise hide part of the fall.
+    worst_dd = float((window / window.cummax() - 1).min())
 
     bench_value = None
     if bench_symbol:
@@ -8486,7 +8969,7 @@ elif view == "Investment Simulator":
     figsim = go.Figure()
     figsim.add_trace(go.Scatter(x=value.index, y=value, name=f"{co.ticker} position",
                                 line=dict(color=T["accent"], width=2.6), fill="tozeroy",
-                                fillcolor=f"rgba(99,102,241,0.10)"))
+                                fillcolor="rgba(99,102,241,0.10)"))
     if bench_value is not None:
         figsim.add_trace(go.Scatter(x=bench_value.index, y=bench_value, name=f"{bench_symbol} benchmark",
                                     line=dict(color=T["warning"], width=2, dash="dash")))
@@ -8508,7 +8991,7 @@ elif view == "Investment Simulator":
            data=pd.DataFrame({"Position": value, "Invested": cost_path,
                               **({"Benchmark": bench_value} if bench_value is not None else {})}))
 
-    rolling = value.pct_change(252, fill_method=None).dropna()
+    rolling = window.pct_change(252, fill_method=None).dropna()
     if not rolling.empty:
         figroll = go.Figure(go.Histogram(x=rolling * 100, nbinsx=45, marker_color=T["accent_soft"], opacity=.85))
         figroll.add_vline(x=0, line_dash="dash", line_color=T["danger"])
@@ -8562,7 +9045,7 @@ elif view == "Portfolio":
             "Ticker": st.column_config.TextColumn("Ticker", help="Any symbol the data source knows.", width="small"),
             "Shares": st.column_config.NumberColumn("Shares", min_value=0.0, step=1.0, format="%.4f"),
             "Cost per share": st.column_config.NumberColumn(
-                f"Cost per share", min_value=0.0, step=1.0, format="%.2f",
+                "Cost per share", min_value=0.0, step=1.0, format="%.2f",
                 help="In the security's own currency. Leave at zero to use the closing price on the "
                      "purchase date."),
             "Purchased": st.column_config.DateColumn("Purchased", format="YYYY-MM-DD"),
@@ -8593,7 +9076,12 @@ elif view == "Portfolio":
 
     rows["Price"] = rows["Ticker"].map(quotes["Price"])
     rows["Value"] = rows["Price"] * rows["Shares"]
+    unpriced = sorted(set(rows.loc[rows["Value"].isna(), "Ticker"]))
+    if unpriced:
+        st.warning(f"Left out of every figure below, because no price or exchange rate was available: "
+                   f"{', '.join(unpriced)}.")
     rows = rows.dropna(subset=["Value"])
+    holdings_key = tuple(h for h in holdings_key if h[0] not in unpriced)
     if rows.empty:
         empty_state("None of those symbols could be priced right now.")
         st.stop()
@@ -8602,7 +9090,8 @@ elif view == "Portfolio":
         empty_state("Portfolio value is zero or unavailable.", "Check that share counts and ticker symbols are valid.")
         st.stop()
     rows["Weight %"] = rows["Value"] / total_value * 100
-    rows["Cost value"] = rows["Cost per share"].fillna(0) * rows["Shares"]
+    rows["Cost value"] = rows["Cost per share"].fillna(0) * rows["Shares"] * rows["Ticker"].map(quotes["_fx"])
+    has_cost = bool((rows["Cost value"] > 0).all())
     rows["Gain %"] = np.where(rows["Cost value"] > 0,
                               (rows["Value"] / rows["Cost value"] - 1) * 100, np.nan)
     _hhi_sum = float(((rows["Weight %"] / 100) ** 2).sum())
@@ -8616,10 +9105,11 @@ elif view == "Portfolio":
          "sub": Fmt.money(rows["Value"].max(), sym),
          "tone": "bad" if rows["Weight %"].max() > 25 else "warn" if rows["Weight %"].max() > 15 else "good"},
         {"label": "Unrealised gain", "value": Fmt.money(
-            float(rows["Value"].sum() - rows["Cost value"].sum()) if (rows["Cost value"] > 0).all() else None, sym),
+            float(rows["Value"].sum() - rows["Cost value"].sum()) if has_cost else None, sym),
          "sub": Fmt.pct(float((rows["Value"].sum() / rows["Cost value"].sum() - 1) * 100), signed=True)
-                if rows["Cost value"].sum() > 0 else "Enter a cost basis to see this",
-         "tone": "good" if rows["Value"].sum() >= rows["Cost value"].sum() else "bad"},
+                if has_cost else "Enter a cost basis for every holding to see this",
+         "tone": "flat" if not has_cost else
+                 "good" if rows["Value"].sum() >= rows["Cost value"].sum() else "bad"},
         {"label": "Effective positions", "value": Fmt.ratio(_eff_pos, 1, suffix=""),
          "sub": "Inverse Herfindahl: how many equal-sized positions this is really equivalent to",
          "tone": "flat",
@@ -8628,7 +9118,8 @@ elif view == "Portfolio":
 
     holdings_view = rows[["Ticker", "Category", "Shares", "Price", "Value", "Weight %", "Gain %"]].set_index("Ticker")
     table(holdings_view, "Current holdings",
-          f"Live prices converted to {target_currency}. Gain is against the cost basis entered above.",
+          f"Live prices converted to {target_currency}. Gain is against the cost basis entered above, "
+          "with cost and price converted at the same rate, so it excludes currency gains and losses.",
           formats={"Shares": "{:,.4f}", "Price": "{:,.2f}", "Value": lambda v: Fmt.money(v, sym),
                    "Weight %": "{:,.1f}%", "Gain %": "{:+,.1f}%"})
 
@@ -8798,9 +9289,9 @@ simply arrived at because a winner was left to run.
                                   **({bench_sym: bench_series / bench_series.iloc[0] * 100}
                                      if bench_series is not None else {})}))
 
-        gap = (tw - mw) if (tw is not None and mw is not None) else None
+        gap = (tw_annual - mw) if (tw_annual is not None and mw is not None) else None
         note(f"""
-The holdings returned **{Fmt.as_pct(tw)}** time-weighted over this window, while the money actually invested
+The holdings returned **{Fmt.as_pct(tw)}** time-weighted over this window, or **{Fmt.as_pct(tw_annual)}** a year, while the money actually invested
 earned **{Fmt.as_pct(mw)}** annualised.
 - **The difference is timing.** {'The money-weighted figure trails the time-weighted one, which means larger contributions went in before weaker stretches.' if (gap or 0) > 0.005 else 'The money-weighted figure leads, which means contributions happened to land before stronger stretches.' if (gap or 0) < -0.005 else 'The two are close, which means contribution timing has had little effect either way.'}
 - **Compare the right one.** Time-weighted is the fair comparison against an index, because an index has no

@@ -2,7 +2,8 @@
 
 import { use, useEffect, useState } from "react";
 import Link from "next/link";
-import type { Candle, QuoteSummary, StatementRow } from "@/lib/yahoo";
+import type { Candle, QuoteSummary } from "@/lib/yahoo";
+import type { StatementsResult } from "@/lib/statement-model";
 import { PriceChart } from "@/components/PriceChart";
 import { FinancialsTable } from "@/components/FinancialsTable";
 import { DcfPanel } from "@/components/DcfPanel";
@@ -11,6 +12,11 @@ import { buildScorecard } from "@/lib/analysis";
 import { price as fmtPrice, pct, ratio, money, num } from "@/lib/format";
 
 const RANGES = ["5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "max"];
+const STATEMENTS = [
+  { kind: "income", title: "Income statement", baseKey: "TotalRevenue" },
+  { kind: "balance", title: "Balance sheet", baseKey: "TotalAssets" },
+  { kind: "cashflow", title: "Cash flow statement", baseKey: undefined },
+] as const;
 type Tab = "overview" | "financials" | "valuation";
 
 interface QuoteResponse {
@@ -23,10 +29,7 @@ interface HistoryResponse {
   candles: Candle[];
 }
 
-interface FinancialsResponse {
-  annual: { income: StatementRow[]; balance: StatementRow[]; cashflow: StatementRow[] };
-  quarterly: { income: StatementRow[]; balance: StatementRow[]; cashflow: StatementRow[] };
-}
+type LoadState = "loading" | "ready" | "failed";
 
 export default function StockPage({
   params,
@@ -36,7 +39,10 @@ export default function StockPage({
 
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [history, setHistory] = useState<HistoryResponse | null>(null);
-  const [financials, setFinancials] = useState<FinancialsResponse | null>(null);
+  const [financials, setFinancials] = useState<StatementsResult | null>(null);
+  const [financialsState, setFinancialsState] = useState<LoadState>("loading");
+  const [quoteFailed, setQuoteFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [range, setRange] = useState("1y");
   const [tab, setTab] = useState<Tab>("overview");
   const [basis, setBasis] = useState<"annual" | "quarterly">("annual");
@@ -49,39 +55,52 @@ export default function StockPage({
     setQuote(null);
     setHistory(null);
     setFinancials(null);
+    setFinancialsState("loading");
+    setQuoteFailed(false);
 
-    async function load() {
-      const [quoteRes, financialsRes] = await Promise.all([
-        fetch(`/api/quote/${encodeURIComponent(symbol)}`),
-        fetch(`/api/financials/${encodeURIComponent(symbol)}`),
-      ]);
-      if (cancelled) return;
-
-      if (quoteRes.status === 404) {
-        setNotFound(true);
-        return;
-      }
-      const quoteData = await quoteRes.json();
-      setQuote(quoteData);
-
-      if (financialsRes.ok) {
-        setFinancials(await financialsRes.json());
+    // Independent requests: a slow or failed one must not hold up the other.
+    async function loadQuote() {
+      try {
+        const res = await fetch(`/api/quote/${encodeURIComponent(symbol)}`);
+        const data = res.ok ? await res.json() : null;
+        if (cancelled) return;
+        if (res.status === 404) setNotFound(true);
+        else if (data) setQuote(data);
+        else setQuoteFailed(true);
+      } catch {
+        if (!cancelled) setQuoteFailed(true);
       }
     }
-    load();
+    async function loadFinancials() {
+      try {
+        const res = await fetch(`/api/financials/${encodeURIComponent(symbol)}`);
+        const data = res.ok ? await res.json() : null;
+        if (cancelled) return;
+        setFinancials(data);
+        setFinancialsState(data ? "ready" : "failed");
+      } catch {
+        if (!cancelled) setFinancialsState("failed");
+      }
+    }
+    loadQuote();
+    loadFinancials();
     return () => {
       cancelled = true;
     };
-  }, [symbol]);
+  }, [symbol, attempt]);
 
   useEffect(() => {
     let cancelled = false;
     async function loadHistory() {
-      const res = await fetch(
-        `/api/history/${encodeURIComponent(symbol)}?range=${range}`
-      );
-      if (cancelled) return;
-      if (res.ok) setHistory(await res.json());
+      try {
+        const res = await fetch(
+          `/api/history/${encodeURIComponent(symbol)}?range=${range}`
+        );
+        const data = res.ok ? await res.json() : null;
+        if (!cancelled && data) setHistory(data);
+      } catch {
+        // The chart shows its own empty state.
+      }
     }
     loadHistory();
     return () => {
@@ -95,9 +114,12 @@ export default function StockPage({
         <div className="card max-w-md text-center space-y-3">
           <div className="section-title">No data for &ldquo;{symbol}&rdquo;</div>
           <p className="kpi-sub">
-            We couldn&apos;t find price or fundamental data for this symbol.
-            Try a different ticker or search by company name.
+            No price or fundamental data came back. Check the ticker, or if it
+            is right, the data provider may be limiting requests.
           </p>
+          <button className="underline block mx-auto" onClick={() => setAttempt((n) => n + 1)}>
+            Try again
+          </button>
           <Link href="/" className="eyebrow inline-block">
             ← Back to search
           </Link>
@@ -149,6 +171,15 @@ export default function StockPage({
         </div>
       </div>
 
+      {quoteFailed && (
+        <Note tone="neg">
+          The quote could not be loaded.{" "}
+          <button className="underline" onClick={() => setAttempt((n) => n + 1)}>
+            Try again
+          </button>
+        </Note>
+      )}
+
       <div className="flex gap-2 border-b" style={{ borderColor: "var(--border)" }}>
         {(["overview", "financials", "valuation"] as Tab[]).map((t) => (
           <button
@@ -173,7 +204,7 @@ export default function StockPage({
               <div className="flex items-baseline justify-between">
                 <Section title="Composite scorecard" />
                 <div className="text-right">
-                  <div className="kpi-value mono">{scorecard.total.toFixed(0)}</div>
+                  <div className="kpi-value mono">{scorecard.total?.toFixed(0) ?? "—"}</div>
                   <div className="kpi-sub">{scorecard.band}</div>
                 </div>
               </div>
@@ -182,7 +213,7 @@ export default function StockPage({
                   <div key={p.name}>
                     <div className="flex justify-between kpi-sub mb-1">
                       <span>{p.name}</span>
-                      <span>{p.score.toFixed(0)}</span>
+                      <span>{p.score?.toFixed(0) ?? "No data"}</span>
                     </div>
                     <div
                       className="h-2 rounded-full overflow-hidden"
@@ -191,7 +222,7 @@ export default function StockPage({
                       <div
                         className="h-full rounded-full"
                         style={{
-                          width: `${p.score}%`,
+                          width: `${p.score ?? 0}%`,
                           background: "var(--accent)",
                         }}
                       />
@@ -272,26 +303,35 @@ export default function StockPage({
               </button>
             ))}
           </div>
-          <div>
-            <Section title="Income statement" />
-            <FinancialsTable
-              rows={statements?.income ?? []}
-              currency={currency}
-              baseKey="totalRevenue"
-            />
-          </div>
-          <div>
-            <Section title="Balance sheet" />
-            <FinancialsTable
-              rows={statements?.balance ?? []}
-              currency={currency}
-              baseKey="totalAssets"
-            />
-          </div>
-          <div>
-            <Section title="Cash flow statement" />
-            <FinancialsTable rows={statements?.cashflow ?? []} currency={currency} />
-          </div>
+          {financialsState === "loading" && (
+            <div className="card kpi-sub" role="status">Loading statements…</div>
+          )}
+          {financialsState === "failed" && (
+            <Note tone="neg">
+              No statements came back for {symbol}. The data provider may be
+              limiting requests.{" "}
+              <button className="underline" onClick={() => setAttempt((n) => n + 1)}>
+                Try again
+              </button>
+            </Note>
+          )}
+          {financials && statements && (
+            <>
+              {STATEMENTS.map(({ kind, title, baseKey }) => (
+                <div key={kind}>
+                  <Section title={title} />
+                  <FinancialsTable
+                    kind={kind}
+                    rows={statements[kind]}
+                    basis={basis}
+                    currency={financials.currency}
+                    baseKey={baseKey}
+                  />
+                </div>
+              ))}
+              <p className="kpi-sub">Source: {financials.sources.join(" and ")}, as reported.</p>
+            </>
+          )}
         </div>
       )}
 

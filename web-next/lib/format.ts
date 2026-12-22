@@ -13,7 +13,7 @@ export const CURRENCY_SYMBOLS: Record<string, string> = {
   SGD: "S$",
   AUD: "A$",
   CAD: "C$",
-  CHF: "CHF",
+  CHF: "CHF ",
   TWD: "NT$",
 };
 
@@ -40,21 +40,20 @@ export function money(
   compact = true
 ): string {
   if (!isFiniteNum(v)) return NA;
-  const sym = currencySymbol(currency);
-  if (!compact) return `${sym}${num(v, 2)}`;
-
+  const sign = v < 0 ? "-" : "";
+  const sym = sign + currencySymbol(currency);
   const abs = Math.abs(v);
-  if (abs >= 1e12) return `${sym}${(v / 1e12).toFixed(2)}T`;
-  if (abs >= 1e9) return `${sym}${(v / 1e9).toFixed(2)}B`;
-  if (abs >= 1e6) return `${sym}${(v / 1e6).toFixed(2)}M`;
-  if (abs >= 1e3) return `${sym}${(v / 1e3).toFixed(2)}K`;
-  return `${sym}${num(v, 2)}`;
+  if (compact) {
+    for (const [cut, suffix] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
+      if (abs >= cut) return `${sym}${(abs / cut).toFixed(2)}${suffix}`;
+    }
+  }
+  return `${sym}${num(abs, 2)}`;
 }
 
 export function price(v: number | null | undefined, currency = "USD"): string {
   if (!isFiniteNum(v)) return NA;
-  const sym = currencySymbol(currency);
-  return `${sym}${num(v, 2)}`;
+  return `${v < 0 ? "-" : ""}${currencySymbol(currency)}${num(Math.abs(v), 2)}`;
 }
 
 export function pct(v: number | null | undefined, decimals = 2): string {
