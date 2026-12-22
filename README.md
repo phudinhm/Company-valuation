@@ -77,9 +77,12 @@ universe is bundled with the app:
   * **Stooq** — daily price history for most developed markets, used whenever
     Yahoo's price endpoint returns nothing.
   * **SEC EDGAR XBRL company facts** — the filings themselves, from the
-    regulator, used whenever Yahoo returns no financial statements for a US
-    filer. Income statement, balance sheet and cash flow are rebuilt from the
-    reported XBRL concepts into the same shape the rest of the app expects.
+    regulator. Yahoo carries four fiscal years, so for US filers the **fifth
+    year** and any line item Yahoo left blank come from here, as do all three
+    statements when Yahoo returns none. Outside the US the app shows the four
+    years Yahoo has and says so. The SEC may refuse requests that carry no
+    contact address: set `SEC_CONTACT` (environment variable or Streamlit
+    secret) to an email address you monitor.
 
   * **Exchange rates** come from Yahoo, then the open ExchangeRate-API endpoint
     (which carries currencies the ECB feed does not, the Vietnamese dong among
@@ -108,6 +111,12 @@ universe is bundled with the app:
   explanation, and offers the underlying data as CSV.
 * **Any view exports** to a standalone HTML report with its charts still
   interactive; statements export as CSV.
+* **One currency per company.** Pence quotes become pounds, and accounts filed
+  in another currency (an ADR, for example) are translated into the trading
+  currency at today's rate before any ratio is computed. If no rate is
+  available the app says so and never assumes 1:1.
+* **Tests run offline** against a small simulated market:
+  `pip install -r requirements-dev.txt`, then `pytest -n auto tests`.
 * **Nothing is stored.** The portfolio table lives in the browser session only —
   it is never written to disk or sent anywhere.
 
