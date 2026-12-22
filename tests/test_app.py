@@ -239,3 +239,52 @@ def test_simulator_annualises_contributions_by_date(run):
         return float(re.search(label + r".*?(-?[\d.]+)%", text).group(1))
     assert grab(lump, "Deepest fall along the way") == grab(contributing, "Deepest fall along the way")
     assert grab(lump, "Annualised return") != grab(contributing, "Annualised return")
+
+
+def test_lines_yahoo_renamed_are_restored(app):
+    end = pd.Timestamp("2026-09-30")
+    inc = pd.DataFrame({"Operating Revenue": [100.0], "EBIT": [30.0], "Reconciled Depreciation": [5.0],
+                        "EBITDA": [np.nan]}, index=[end])
+    out = app._restore_missing_lines(inc)
+    assert out.loc[end, "Total Revenue"] == 100.0
+    assert out.loc[end, "EBITDA"] == 35.0
+    kept = app._restore_missing_lines(inc.assign(**{"Total Revenue": 101.0, "EBITDA": 36.0}))
+    assert list(kept.loc[end, ["Total Revenue", "EBITDA"]]) == [101.0, 36.0]
+
+
+def test_sec_key_comes_from_filing_links_without_a_contact(app, market, monkeypatch):
+    monkeypatch.delenv("SEC_CONTACT", raising=False)
+    assert app._sec_cik("AAPL") == "CIK0000320193"
+    market.sec_links = {}
+    app._sec_cik.clear()
+    assert app._sec_cik("AAPL") is None
+    assert not any("company_tickers" in str(url) for _, url in market.calls)
+    monkeypatch.setenv("SEC_CONTACT", "ops@example.com")
+    app._sec_cik.clear()
+    assert app._sec_cik("AAPL") == "CIK0000320193"
+
+
+def test_filings_per_ordinary_share_are_restated_per_adr(app):
+    d = [pd.Timestamp(f"{y}-12-31") for y in (2021, 2022, 2023)]
+    yahoo = pd.DataFrame({"Diluted EPS": [196.0, 164.25]}, index=d[1:])
+    sec = pd.DataFrame({"Diluted EPS": [23.0, 39.2, 32.85]}, index=d)
+    assert app._merge_statements(yahoo, sec)["Diluted EPS"].tolist() == pytest.approx([115.0, 196.0, 164.25])
+    # an ordinary restatement in one year is not a share-basis difference
+    sec.loc[d[1], "Diluted EPS"] = 150.0
+    sec.loc[d[2], "Diluted EPS"] = 164.25
+    assert app._merge_statements(yahoo, sec)["Diluted EPS"].iloc[0] == 23.0
+
+
+def test_filing_currency_survives_a_quote_outage(app, market):
+    market.quote_up = False
+    assert app.statement_currency("TSM") == "TWD"
+    market.series_up = False
+    app._filing_currency.clear()
+    assert app.statement_currency("TSM") is None      # unknown, not assumed
+
+
+def test_unknown_filing_currency_is_flagged_on_the_page(run, market):
+    market.quote_up = market.series_up = False
+    at = run("TSM")
+    assert not at.exception
+    assert any("did not say which currency" in w.value for w in at.warning)

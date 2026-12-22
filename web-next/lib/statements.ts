@@ -18,9 +18,25 @@ interface TimeseriesPoint {
   asOfDate?: string;
   currencyCode?: string;
   reportedValue?: { raw?: number };
+  restatedValue?: { raw?: number }; // the coded series use this one
 }
 
 type Period = "annual" | "quarterly";
+
+// Yahoo now leaves these lines empty under their own names and serves them
+// under a code instead.
+const CODES: Record<string, string> = {
+  TotalRevenue: "EQ2CG",
+  DilutedEPS: "EQ4P8",
+  BasicEPS: "EQBQ4",
+  DilutedAverageShares: "EQAFC",
+};
+const CODE_SUFFIX: Record<Period, string> = { annual: "12M", quarterly: "3M" };
+// Read only to rebuild EBITDA the way Yahoo defines it.
+const EBITDA_PARTS = ["EBIT", "ReconciledDepreciation"];
+
+const seriesNames = (period: Period, item: string) =>
+  CODES[item] ? [period + item, `${CODES[item]}_${CODE_SUFFIX[period]}`] : [period + item];
 
 function emptyStatements(): Statements {
   return { income: [], balance: [], cashflow: [] };
@@ -32,9 +48,9 @@ function emptyStatements(): Statements {
  * financials page reads.
  */
 async function fetchYahooStatements(symbol: string) {
-  const items = KINDS.flatMap((k) => LINE_ITEMS[k]);
+  const items = [...KINDS.flatMap((k) => LINE_ITEMS[k]), ...EBITDA_PARTS];
   const types = (["annual", "quarterly"] as Period[]).flatMap((p) =>
-    items.map((i) => p + i)
+    items.flatMap((i) => seriesNames(p, i))
   );
   const now = Math.floor(Date.now() / 1000);
   const query = new URLSearchParams({
@@ -72,15 +88,22 @@ async function fetchYahooStatements(symbol: string) {
   for (const period of ["annual", "quarterly"] as Period[]) {
     for (const kind of KINDS) {
       const rows = new Map<string, StatementRow>();
-      for (const item of LINE_ITEMS[kind]) {
-        for (const point of found.get(period + item) ?? []) {
-          const value = point?.reportedValue?.raw;
+      const wanted = kind === "income" ? [...LINE_ITEMS.income, ...EBITDA_PARTS] : LINE_ITEMS[kind];
+      for (const item of wanted) {
+        const points = seriesNames(period, item).flatMap((name) => found.get(name) ?? []);
+        for (const point of points) {
+          const value = point?.reportedValue?.raw ?? point?.restatedValue?.raw;
           if (!point?.asOfDate || typeof value !== "number") continue;
           const row = rows.get(point.asOfDate) ?? { date: point.asOfDate, values: {} };
-          row.values[item] = value;
+          row.values[item] ??= value;
           rows.set(point.asOfDate, row);
           out.currency ??= point.currencyCode ?? null;
         }
+      }
+      for (const { values: v } of rows.values()) {
+        if (v.EBIT != null && v.ReconciledDepreciation != null)
+          v.EBITDA ??= v.EBIT + v.ReconciledDepreciation;
+        for (const part of EBITDA_PARTS) delete v[part];
       }
       out[period][kind] = dropStubs([...rows.values()]);
     }

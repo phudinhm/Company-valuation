@@ -79,6 +79,32 @@ export function dropStubs(rows: StatementRow[]): StatementRow[] {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
+const samePeriod = (a: StatementRow, b: StatementRow) =>
+  Math.abs(Date.parse(a.date) - Date.parse(b.date)) <= PERIOD_MATCH_DAYS * DAY;
+
+/**
+ * A foreign filer reports per ordinary share while its ADR may stand for
+ * several, so restate on the primary's basis using the years both cover.
+ */
+function onSameShareBasis(primary: StatementRow[], filings: StatementRow[]): StatementRow[] {
+  const factors: Record<string, number> = {};
+  for (const item of ["BasicEPS", "DilutedEPS", "DilutedAverageShares"]) {
+    const ratios = filings
+      .map((f) => (primary.find((p) => samePeriod(p, f))?.values[item] ?? NaN) / (f.values[item] ?? NaN))
+      .filter((r) => Number.isFinite(r))
+      .sort((a, b) => a - b);
+    const factor = ratios[Math.floor(ratios.length / 2)];
+    if (ratios.length && Math.abs(factor - 1) > 0.1 && ratios.every((r) => Math.abs(r / factor - 1) < 0.05))
+      factors[item] = factor;
+  }
+  return filings.map((f) => {
+    const values = { ...f.values };
+    for (const [item, factor] of Object.entries(factors))
+      if (values[item] != null) values[item] = values[item]! * factor;
+    return { date: f.date, values };
+  });
+}
+
 /**
  * Adds the years and line items the primary source lacks. Periods are matched
  * by date, not calendar year: 52/53-week filers can close two fiscal years in
@@ -88,13 +114,10 @@ export function mergeRows(
   primary: StatementRow[],
   filings: StatementRow[]
 ): StatementRow[] {
+  filings = onSameShareBasis(primary, filings);
   const merged = primary.map((r) => ({ date: r.date, values: { ...r.values } }));
   for (const filed of filings) {
-    const match = merged.find(
-      (r) =>
-        Math.abs(Date.parse(r.date) - Date.parse(filed.date)) <=
-        PERIOD_MATCH_DAYS * DAY
-    );
+    const match = merged.find((r) => samePeriod(r, filed));
     if (match) match.values = { ...filed.values, ...match.values };
     else merged.push({ date: filed.date, values: { ...filed.values } });
   }

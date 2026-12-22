@@ -42,6 +42,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
+from yfinance.data import YfData
 from plotly.offline import get_plotlyjs_version
 from plotly.subplots import make_subplots
 from scipy.stats import norm
@@ -1177,6 +1178,10 @@ def _drop_stub_periods(frame: pd.DataFrame) -> pd.DataFrame:
 PERIOD_MATCH_DAYS = 45
 
 
+SHARE_BASIS_ITEMS = ("Basic EPS", "Diluted EPS", "Basic Average Shares", "Diluted Average Shares",
+                     "Share Issued", "Ordinary Shares Number")
+
+
 def _merge_statements(primary: pd.DataFrame, filings: pd.DataFrame) -> pd.DataFrame:
     """Completes the primary source with the company's own filings.
 
@@ -1198,6 +1203,14 @@ def _merge_statements(primary: pd.DataFrame, filings: pd.DataFrame) -> pd.DataFr
     aligned = aligned[~aligned.index.duplicated(keep="last")]
     base = primary.copy()
     base.index = anchors
+    # A foreign filer reports per ordinary share while its ADR may stand for
+    # several, so restate on the primary's basis using the years both cover.
+    for name in SHARE_BASIS_ITEMS:
+        if name in base and name in aligned:
+            ratio = (base[name] / aligned[name]).replace([np.inf, -np.inf], np.nan).dropna()
+            factor = ratio.median() if len(ratio) else 1.0
+            if abs(factor - 1) > 0.1 and (ratio / factor - 1).abs().max() < 0.05:
+                aligned[name] = aligned[name] * factor
     merged = base.combine_first(aligned).sort_index()
     # combine_first sorts columns alphabetically; keep statement order instead.
     order = list(dict.fromkeys([*primary.columns, *filings.columns]))
@@ -1317,16 +1330,20 @@ def _stooq_window(ticker: str, period: str) -> pd.DataFrame:
 # identification, and the 10 requests/second guidance is respected simply by how
 # little this app calls it (twice per company, both cached for a day).
 #
-# It rejects clients that give no contact address, so set SEC_CONTACT (an
+# It asks automated clients for a contact address: set SEC_CONTACT (an
 # environment variable or a Streamlit secret) to an email address you monitor.
-def _sec_headers() -> dict:
+def _sec_contact() -> str:
     contact = os.environ.get("SEC_CONTACT", "")
     if not contact:
         try:
             contact = str(st.secrets.get("SEC_CONTACT", ""))
         except Exception:   # no secrets file on this deployment
             contact = ""
-    return {"User-Agent": f"Investment Terminal research app {contact}".strip()}
+    return contact
+
+
+def _sec_headers() -> dict:
+    return {"User-Agent": f"Investment Terminal research app {_sec_contact()}".strip()}
 
 
 
@@ -1399,6 +1416,17 @@ def _sec_cik(ticker: str):
     """Maps a ticker to its SEC central index key. US listings only."""
     base = (ticker or "").split(".")[0].upper().replace("-", "")
     if not base or ("." in (ticker or "") and not ticker.upper().endswith(".US")):
+        return None
+    # Yahoo's filing links end in the issuer's key.
+    try:
+        links = [str(f.get("edgarUrl", "")) for f in yf.Ticker(ticker).sec_filings or []]
+        keys = [m.group(1) for m in (re.search(r"_(\d{1,10})$", link) for link in links) if m]
+        if keys:
+            return f"CIK{int(max(set(keys), key=keys.count)):010d}"
+    except Exception as exc:
+        note_error("sec filing links", exc)
+    # The SEC's own directory answers only clients that declare a contact.
+    if not _sec_contact():
         return None
     data = _http_json("https://www.sec.gov/files/company_tickers.json", headers=_sec_headers())
     for row in (data or {}).values():
@@ -1547,6 +1575,32 @@ def load_info(ticker: str) -> dict:
     return _fetch_info(ticker)
 
 
+@st.cache_data(max_entries=100, ttl=86400, show_spinner=False)
+def _filing_currency(ticker: str) -> str:
+    """The currency stamped on the statements themselves. Raises when it cannot
+    be read, so that a failed request is not remembered for a day."""
+    now = int(datetime.now().timestamp())
+    payload = YfData().get(
+        f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}",
+        params={"symbol": ticker, "type": "annualNetIncome", "period1": now - 6 * 366 * 86400, "period2": now},
+    ).json()
+    points = payload["timeseries"]["result"][0]["annualNetIncome"]
+    return next(p["currencyCode"] for p in reversed(points) if p and p.get("currencyCode"))
+
+
+def statement_currency(ticker: str):
+    """Currency the accounts are filed in, or None when nothing says. Guessing
+    the trading currency instead would show Taiwan dollars as US dollars."""
+    known = load_info(ticker).get("financialCurrency")
+    if known:
+        return known
+    try:
+        return _filing_currency(ticker)
+    except Exception as exc:
+        note_error("statement currency", exc)
+        return None
+
+
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
 def load_fast_info(ticker: str) -> dict:
     return _fetch_fast_info(ticker)
@@ -1591,7 +1645,7 @@ def _cap_recent_periods(statements: dict, quarterly: bool) -> dict:
     hand back a decade or more of history, which would otherwise make annual
     tables and charts grow without bound as a company ages."""
     keep = QUARTERS_SHOWN if quarterly else ANNUAL_YEARS_SHOWN
-    return {key: frame.tail(keep) for key, frame in statements.items()}
+    return {key: frame.tail(keep).dropna(axis=1, how="all") for key, frame in statements.items()}
 
 
 STATEMENT_RETRY_SECONDS = 120
@@ -1610,6 +1664,22 @@ def load_statements(ticker: str, quarterly: bool = False) -> dict:
     return out
 
 
+def _restore_missing_lines(inc: pd.DataFrame) -> pd.DataFrame:
+    """Fills headline lines Yahoo now leaves empty under their own names."""
+    if inc.empty:
+        return inc
+    inc = inc.copy()
+
+    def fill(name, values):
+        inc[name] = inc[name].fillna(values) if name in inc else values
+
+    if "Operating Revenue" in inc:
+        fill("Total Revenue", inc["Operating Revenue"])
+    if {"EBIT", "Reconciled Depreciation"} <= set(inc.columns):
+        fill("EBITDA", inc["EBIT"] + inc["Reconciled Depreciation"])
+    return inc
+
+
 @st.cache_data(max_entries=100, ttl=3600, show_spinner=False)
 def _load_statements(ticker: str, quarterly: bool, attempt: int) -> dict:
     t = yf.Ticker(ticker)
@@ -1621,6 +1691,7 @@ def _load_statements(ticker: str, quarterly: bool, attempt: int) -> dict:
         except Exception as exc:
             note_error(f"{prefix}{attr}", exc)
             out[key] = pd.DataFrame()
+    out["inc"] = _restore_missing_lines(out["inc"])
     from_primary = any(not frame.empty for frame in out.values())
 
     # The primary source stops at four fiscal years, so the fifth always comes
@@ -1628,8 +1699,9 @@ def _load_statements(ticker: str, quarterly: bool, attempt: int) -> dict:
     # the filings are only read when a statement is missing.
     from_filings = False
     if not quarterly or any(frame.empty for frame in out.values()):
-        currency = load_info(ticker).get("financialCurrency") or "USD"
-        filings = load_sec_statements(ticker, quarterly, currency)
+        # Filings are only mixed into Yahoo's figures when the currency is known.
+        currency = statement_currency(ticker) or ("" if from_primary else "USD")
+        filings = load_sec_statements(ticker, quarterly, currency) if currency else {}
         from_filings = any(not frame.empty for frame in filings.values())
         for key, frame in filings.items():
             if not quarterly or out[key].empty:
@@ -2844,7 +2916,7 @@ class Company:
 
     @cached_property
     def reporting_currency(self):
-        reported = self._raw.get("financialCurrency") or self.currency
+        reported = self._raw.get("financialCurrency") or statement_currency(self.ticker) or self.currency
         return MINOR_UNITS.get(reported, (reported, 1.0))[0]
 
     @cached_property
@@ -4871,6 +4943,10 @@ if _isnum(hi52) and _isnum(lo52) and co.price:
 
 if fx_note:
     st.warning(fx_note)
+if not co.info.get("financialCurrency") and statement_currency(co.ticker) is None:
+    st.warning(f"The data provider did not say which currency {co.name} files its accounts in. They are shown as "
+               f"{native_currency}, which is wrong for most ADRs and some foreign listings. Reload in a few minutes "
+               f"before relying on any statement figure or valuation.")
 if co.statement_fx is None:
     st.warning(f"{co.name} files its accounts in {co.reporting_currency} but trades in {native_currency}, and no "
                f"exchange rate between the two was available. Statement figures below are still in "
@@ -6506,7 +6582,7 @@ elif view == "Financial Statements":
         layout = ["Total Revenue", "Cost Of Revenue", "Gross Profit", "Gross margin",
                   "Research And Development", "Selling General And Administration", "Operating Expense",
                   "Operating Income", "Operating margin", "EBITDA", "Net Interest Income", "Interest Expense",
-                  "Net Non Operating Interest Income Expense", "Other Income Expense", "Pretax Income",
+                  "Other Income Expense", "Pretax Income",
                   "Tax Provision", "Net Income", "Net margin", "Basic EPS", "Diluted EPS",
                   "Diluted Average Shares"]
         margins = {"Gross margin": "Gross Profit", "Operating margin": "Operating Income",
@@ -6561,7 +6637,8 @@ elif view == "Financial Statements":
             formats = {c: "{:,.0f}" for c in labels}
             if n >= 2:
                 a, b = sub_[labels[0]], sub_[labels[1]]
-                change = (a - b) / b.abs().replace(0, np.nan) * 100
+                # A percentage between a loss and a profit says nothing.
+                change = ((a - b) / b.abs() * 100).where((b != 0) & (a * b >= 0))
                 change.loc[ratio_rows] = (a - b).loc[ratio_rows]
                 sub_["Latest change"] = change
                 formats["Latest change"] = "{:+,.1f}%"

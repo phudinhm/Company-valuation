@@ -79,7 +79,7 @@ export interface Split {
   ratio: number;
 }
 
-// The SEC refuses clients that give no contact address. Set SEC_CONTACT to an
+// The SEC asks automated clients for a contact address. Set SEC_CONTACT to an
 // email address you monitor.
 async function secJson<T>(url: string): Promise<T | null> {
   try {
@@ -98,6 +98,32 @@ let cikByTicker: Map<string, string> | null = null;
 
 async function findCik(symbol: string): Promise<string | null> {
   if (symbol.includes(".")) return null; // listed outside the US
+  return (await cikFromYahoo(symbol)) ?? (await cikFromDirectory(symbol));
+}
+
+/** Yahoo's filing links end in the issuer's key. */
+async function cikFromYahoo(symbol: string): Promise<string | null> {
+  const url = `https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=secFilings`;
+  const res = (await yahooFetch(url, true)) ?? (await yahooFetch(url));
+  if (!res) return null;
+  try {
+    const filings: { edgarUrl?: string }[] =
+      (await res.json())?.quoteSummary?.result?.[0]?.secFilings?.filings ?? [];
+    const counts = new Map<string, number>();
+    for (const f of filings) {
+      const key = f.edgarUrl?.match(/_(\d{1,10})$/)?.[1];
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const top = [...counts].sort((a, b) => b[1] - a[1])[0];
+    return top ? top[0].padStart(10, "0") : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The SEC's directory answers only clients that declare a contact. */
+async function cikFromDirectory(symbol: string): Promise<string | null> {
+  if (!process.env.SEC_CONTACT) return null;
   if (!cikByTicker) {
     const rows = await secJson<Record<string, { cik_str: number; ticker: string }>>(
       "https://www.sec.gov/files/company_tickers.json"

@@ -152,8 +152,12 @@ class FakeMarket:
         self.empty = set()      # {"income_stmt", ...}
         self.calls = []
         self.sec_up = True
+        self.sec_links = {"AAPL": [
+            {"edgarUrl": "https://finance.yahoo.com/sec-filing/AAPL/0000320193-26-000026_320193"}]}
         self.splits = {}
         self.fx_up = True
+        self.quote_up = True
+        self.series_up = True
 
     def ticker(self, symbol, session=None):
         market = self
@@ -165,7 +169,7 @@ class FakeMarket:
                     return pd.DataFrame()
                 return statements(symbol, quarterly)[i]
 
-            info = property(lambda s: info(symbol))
+            info = property(lambda s: info(symbol) if market.quote_up else {})
             income_stmt = property(lambda s: s._stmt("income_stmt", 0, False))
             balance_sheet = property(lambda s: s._stmt("balance_sheet", 1, False))
             cash_flow = property(lambda s: s._stmt("cash_flow", 2, False))
@@ -173,6 +177,7 @@ class FakeMarket:
             quarterly_balance_sheet = property(lambda s: s._stmt("quarterly_balance_sheet", 1, True))
             quarterly_cash_flow = property(lambda s: s._stmt("quarterly_cash_flow", 2, True))
             splits = property(lambda s: market.splits.get(symbol, pd.Series(dtype="float64")))
+            sec_filings = property(lambda s: market.sec_links.get(symbol, []))
             fast_info = {}
             news = []
             calendar = {}
@@ -194,6 +199,13 @@ class FakeMarket:
     def download(self, tickers, **kw):
         frames = {t: history(t)["Close"].tz_localize(None) for t in tickers if not history(t).empty}
         return pd.concat({"Close": pd.DataFrame(frames)}, axis=1) if frames else pd.DataFrame()
+
+    def yahoo_get(self, url, params=None, **kw):
+        if not self.series_up:
+            raise ConnectionError("offline")
+        point = {"asOfDate": "2025-12-31", "currencyCode": PROFILE[params["symbol"]]["fin"]}
+        body = {"timeseries": {"result": [{"annualNetIncome": [None, point]}]}}
+        return type("Response", (), {"json": lambda self: body})()
 
     def offline(self, *a, **kw):
         raise ConnectionError("offline")
@@ -261,9 +273,11 @@ def market(monkeypatch):
     import streamlit as st
     import urllib.request
     import yfinance as yf
+    from yfinance.data import YfData
     m = FakeMarket()
     monkeypatch.setattr(yf, "Ticker", m.ticker)
     monkeypatch.setattr(yf, "download", m.download)
+    monkeypatch.setattr(YfData, "get", m.yahoo_get)
     monkeypatch.setattr(yf, "Search", m.offline)
     monkeypatch.setattr(yf, "Lookup", m.offline)
     monkeypatch.setattr(urllib.request, "urlopen", m.urlopen)

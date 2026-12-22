@@ -80,7 +80,7 @@ universe is bundled with the app:
     regulator. Yahoo carries four fiscal years, so for US filers the **fifth
     year** and any line item Yahoo left blank come from here, as do all three
     statements when Yahoo returns none. Outside the US the app shows the four
-    years Yahoo has and says so. The SEC may refuse requests that carry no
+    years Yahoo has and says so. The SEC asks automated clients to give a
     contact address: set `SEC_CONTACT` (environment variable or Streamlit
     secret) to an email address you monitor.
 
