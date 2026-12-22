@@ -1,3 +1,5 @@
+import { majorUnit } from "./units";
+
 export const BROWSER_HEADERS: Record<string, string> = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -112,7 +114,7 @@ export async function fetchChart(
       if (!result) continue;
       const timestamps: number[] = result.timestamp ?? [];
       const quote = result.indicators?.quote?.[0] ?? {};
-      const currency = result.meta?.currency ?? null;
+      const { currency, scale } = majorUnit(result.meta?.currency ?? null);
       const candles: Candle[] = [];
       for (let i = 0; i < timestamps.length; i++) {
         const open = quote.open?.[i];
@@ -128,10 +130,10 @@ export async function fetchChart(
           continue;
         candles.push({
           time: timestamps[i],
-          open,
-          high,
-          low,
-          close,
+          open: open * scale,
+          high: high * scale,
+          low: low * scale,
+          close: close * scale,
           volume: quote.volume?.[i] ?? 0,
         });
       }
@@ -148,6 +150,7 @@ export interface QuoteSummary {
   shortName: string | null;
   longName: string | null;
   currency: string | null;
+  financialCurrency: string | null;
   exchange: string | null;
   sector: string | null;
   industry: string | null;
@@ -249,6 +252,7 @@ export async function fetchQuoteSummary(
       shortName: price.shortName ?? null,
       longName: price.longName ?? null,
       currency: price.currency ?? summaryDetail.currency ?? null,
+      financialCurrency: financialData.financialCurrency ?? null,
       exchange: price.exchangeName ?? null,
       sector: assetProfile.sector ?? null,
       industry: assetProfile.industry ?? null,
@@ -303,84 +307,6 @@ export async function fetchQuoteSummary(
       fiscalYearEnd: rawDate(keyStats.nextFiscalYearEnd) ?? rawDate(keyStats.lastFiscalYearEnd),
       mostRecentQuarter: rawDate(keyStats.mostRecentQuarter),
     };
-  } catch {
-    return null;
-  }
-}
-
-export interface StatementRow {
-  date: string;
-  values: Record<string, number | null>;
-}
-
-export interface Statements {
-  income: StatementRow[];
-  balance: StatementRow[];
-  cashflow: StatementRow[];
-}
-
-export const STATEMENT_MODULES =
-  "incomeStatementHistory,incomeStatementHistoryQuarterly,balanceSheetHistory,balanceSheetHistoryQuarterly,cashflowStatementHistory,cashflowStatementHistoryQuarterly";
-
-function rawStatement(
-  entries: Record<string, unknown>[] | undefined
-): StatementRow[] {
-  if (!entries) return [];
-  const rows: StatementRow[] = [];
-  for (const entry of entries) {
-    const dateStr = rawDate(entry.endDate);
-    if (!dateStr) continue;
-    const values: Record<string, number | null> = {};
-    for (const [key, val] of Object.entries(entry)) {
-      if (key === "endDate" || key === "maxAge") continue;
-      values[key] = raw(val);
-    }
-    rows.push({ date: dateStr, values });
-  }
-  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  return rows;
-}
-
-export async function fetchStatements(
-  symbol: string
-): Promise<{ annual: Statements; quarterly: Statements } | null> {
-  const url = `https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(
-    symbol
-  )}?modules=${STATEMENT_MODULES}`;
-
-  const res =
-    (await yahooFetch(url, true)) ?? (await yahooFetch(url, false));
-  if (!res) return null;
-
-  try {
-    const json = await res.json();
-    const result = json?.quoteSummary?.result?.[0];
-    if (!result) return null;
-
-    const annual: Statements = {
-      income: rawStatement(result.incomeStatementHistory?.incomeStatementHistory),
-      balance: rawStatement(result.balanceSheetHistory?.balanceSheetStatements),
-      cashflow: rawStatement(
-        result.cashflowStatementHistory?.cashflowStatements
-      ),
-    };
-    const quarterly: Statements = {
-      income: rawStatement(
-        result.incomeStatementHistoryQuarterly?.incomeStatementHistory
-      ),
-      balance: rawStatement(
-        result.balanceSheetHistoryQuarterly?.balanceSheetStatements
-      ),
-      cashflow: rawStatement(
-        result.cashflowStatementHistoryQuarterly?.cashflowStatements
-      ),
-    };
-
-    const isEmpty = (s: Statements) =>
-      s.income.length === 0 && s.balance.length === 0 && s.cashflow.length === 0;
-    if (isEmpty(annual) && isEmpty(quarterly)) return null;
-
-    return { annual, quarterly };
   } catch {
     return null;
   }
@@ -463,8 +389,12 @@ export async function fetchFxRate(
   to: string
 ): Promise<number | null> {
   if (from.toUpperCase() === to.toUpperCase()) return 1;
-  const pair = `${from.toUpperCase()}${to.toUpperCase()}=X`;
-  const result = await fetchChart(pair, "5d");
-  if (!result || result.candles.length === 0) return null;
-  return result.candles[result.candles.length - 1].close;
+  const lastClose = async (a: string, b: string) => {
+    const result = await fetchChart(`${a}${b}=X`.toUpperCase(), "5d");
+    return result?.candles.at(-1)?.close ?? null;
+  };
+  const direct = await lastClose(from, to);
+  if (direct) return direct;
+  const inverse = await lastClose(to, from);
+  return inverse ? 1 / inverse : null;
 }

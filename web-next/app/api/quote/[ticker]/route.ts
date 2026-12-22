@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchQuoteSummary, fetchChart, fetchFxRate } from "@/lib/yahoo";
 import { fetchStooqHistory } from "@/lib/stooq";
+import { alignUnits, majorUnit } from "@/lib/units";
 
 export async function GET(
   request: NextRequest,
@@ -10,10 +11,19 @@ export async function GET(
   const symbol = decodeURIComponent(ticker).toUpperCase();
   const targetCurrency = request.nextUrl.searchParams.get("currency");
 
-  const [summary, chart] = await Promise.all([
+  const [quoted, chart] = await Promise.all([
     fetchQuoteSummary(symbol),
     fetchChart(symbol, "5d"),
   ]);
+
+  let summary = quoted;
+  if (quoted) {
+    const trading = majorUnit(quoted.currency).currency;
+    const reported = majorUnit(quoted.financialCurrency).currency;
+    const rate =
+      trading && reported ? await fetchFxRate(reported, trading) : null;
+    summary = alignUnits(quoted, rate);
+  }
 
   let price = summary?.regularMarketPrice ?? null;
   const currency = summary?.currency ?? chart?.currency ?? null;

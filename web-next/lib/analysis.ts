@@ -107,7 +107,7 @@ export function computeDcf(inputs: DcfInputs): DcfResult {
     baseFcf,
     growth1,
     years1,
-    growth2 = (growth1 + inputs.terminalGrowth) / 2,
+    growth2 = inputs.terminalGrowth, // the rate the fade ends at
     years2 = 5,
     terminalGrowth,
     wacc,
@@ -171,8 +171,7 @@ export function capmWacc(
   return { wacc, costEquity };
 }
 
-export function scale(v: number | null, lo: number, hi: number): number {
-  if (v == null || !Number.isFinite(v)) return 50;
+export function scale(v: number, lo: number, hi: number): number {
   if (hi === lo) return 50;
   const pct = ((v - lo) / (hi - lo)) * 100;
   return Math.max(0, Math.min(100, pct));
@@ -186,9 +185,14 @@ export function avg(values: (number | null | undefined)[]): number | null {
   return nums.reduce((a, b) => a + b, 0) / nums.length;
 }
 
+// A multiple below zero comes from a loss or negative equity, not a bargain.
+function isPositive(v: number | null): v is number {
+  return v != null && v > 0;
+}
+
 export interface Pillar {
   name: string;
-  score: number;
+  score: number | null;
   weight: number;
 }
 
@@ -206,17 +210,17 @@ export interface ScorecardMetrics {
 }
 
 export function buildScorecard(metrics: ScorecardMetrics): {
-  total: number;
+  total: number | null;
   band: string;
   pillars: Pillar[];
 } {
   const valuationScore = avg([
-    metrics.trailingPE != null ? 100 - scale(metrics.trailingPE, 5, 40) : null,
-    metrics.priceToBook != null ? 100 - scale(metrics.priceToBook, 0.5, 10) : null,
-    metrics.enterpriseToEbitda != null
+    isPositive(metrics.trailingPE) ? 100 - scale(metrics.trailingPE, 5, 40) : null,
+    isPositive(metrics.priceToBook) ? 100 - scale(metrics.priceToBook, 0.5, 10) : null,
+    isPositive(metrics.enterpriseToEbitda)
       ? 100 - scale(metrics.enterpriseToEbitda, 4, 25)
       : null,
-  ]) ?? 50;
+  ]);
 
   const profitabilityScore = avg([
     metrics.profitMargins != null ? scale(metrics.profitMargins * 100, 0, 30) : null,
@@ -224,19 +228,21 @@ export function buildScorecard(metrics: ScorecardMetrics): {
     metrics.operatingMargins != null
       ? scale(metrics.operatingMargins * 100, 0, 30)
       : null,
-  ]) ?? 50;
+  ]);
 
   const financialHealthScore = avg([
     metrics.currentRatio != null ? scale(metrics.currentRatio, 0.5, 3) : null,
-    metrics.debtToEquity != null
+    metrics.debtToEquity != null && metrics.debtToEquity < 0
+      ? 0 // negative equity
+      : metrics.debtToEquity != null
       ? 100 - scale(metrics.debtToEquity, 0, 200)
       : null,
-  ]) ?? 50;
+  ]);
 
   const growthScore = avg([
     metrics.revenueGrowth != null ? scale(metrics.revenueGrowth * 100, -10, 30) : null,
     metrics.earningsGrowth != null ? scale(metrics.earningsGrowth * 100, -10, 40) : null,
-  ]) ?? 50;
+  ]);
 
   const pillars: Pillar[] = [
     { name: "Valuation", score: valuationScore, weight: 0.3 },
@@ -245,10 +251,17 @@ export function buildScorecard(metrics: ScorecardMetrics): {
     { name: "Growth", score: growthScore, weight: 0.2 },
   ];
 
-  const total = pillars.reduce((sum, p) => sum + p.score * p.weight, 0);
+  // A pillar with no data is left out and the others reweighted, so a gap in
+  // the feed is not scored as average performance.
+  const scored = pillars.filter((p) => p.score != null);
+  const weight = scored.reduce((sum, p) => sum + p.weight, 0);
+  const total = weight
+    ? scored.reduce((sum, p) => sum + p.score! * p.weight, 0) / weight
+    : null;
 
   let band: string;
-  if (total >= 80) band = "Exceptional";
+  if (total == null) band = "Not enough data";
+  else if (total >= 80) band = "Exceptional";
   else if (total >= 65) band = "Strong";
   else if (total >= 50) band = "Solid";
   else if (total >= 35) band = "Mixed";
