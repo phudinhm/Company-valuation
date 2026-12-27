@@ -530,7 +530,7 @@ div[data-baseweb="menu"] li:hover, ul[role="listbox"] li:hover {
 
 /* On a phone the columns stack, and the conclusion should come before the score. */
 @media (max-width: 640px) {
-  .st-key-decide [data-testid="stColumn"]:nth-of-type(2) { order: -1; }
+  [data-testid="stHorizontalBlock"]:has(.decide-mark) > div:nth-of-type(2) { order: -1; }
 }
 
 /* ---------- 52-week range bar ---------- */
@@ -4880,12 +4880,12 @@ if view == "Executive Dashboard":
             "A single screen answering: what is the market paying, what is the business earning, "
             "how solid is the balance sheet, and where are the warning signs.")
 
-    v_left, v_right = st.container(key="decide").columns([1.05, 2], vertical_alignment="top")
+    v_left, v_right = st.columns([1.05, 2], vertical_alignment="top")
     with v_left:
         total = scorecard["total"]
         band_colour = (T["success"] if (total or 0) >= 65 else T["warning"] if (total or 0) >= 40 else T["danger"])
         st.markdown(
-            f"<div class='card'><div class='eyebrow'>Composite screen</div>"
+            f"<div class='card decide-mark'><div class='eyebrow'>Composite screen</div>"
             f"<div class='verdict' style='margin-top:8px'>"
             f"<div><div class='verdict-score' style='color:{band_colour}'>"
             f"{'—' if total is None else f'{total:.0f}'}"
