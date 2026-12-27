@@ -21,6 +21,8 @@ Design rules applied throughout:
 
 from __future__ import annotations
 
+import base64
+
 import html as _html
 import io
 import json
@@ -31,15 +33,18 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import time
+
 import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
+from yfinance.data import YfData
 from plotly.subplots import make_subplots
 from scipy.stats import norm
 
@@ -55,7 +60,7 @@ st.set_page_config(
     page_title=APP_NAME,
     page_icon=None,
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",   # closed on phones, where it covers the page
 )
 
 # A single source of truth for colour: the same dictionary drives the CSS
@@ -391,7 +396,7 @@ div[data-baseweb="tooltip"], [data-testid="stTooltipContent"], div[role="tooltip
 .stButton > button:not([kind="primary"]) *, .stDownloadButton > button:not([kind="primary"]) * {
     color: var(--text) !important;
 }
-.stButton > button, .stDownloadButton > button { border-radius: 8px; font-size: var(--fs-small);
+.stButton > button, .stDownloadButton > button { border-radius: 10px; font-size: var(--fs-small);
     transition: transform 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease; }
 .stButton > button:hover, .stDownloadButton > button:hover {
     transform: translateY(-1px); box-shadow: 0 4px 12px var(--shadow); border-color: var(--accent) !important;
@@ -452,7 +457,7 @@ div[data-baseweb="menu"] li:hover, ul[role="listbox"] li:hover {
 .eyebrow { font-size: var(--fs-label); font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--muted) !important; }
 
 /* ---------- Cards ---------- */
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
     padding: var(--card-pad); box-shadow: 0 1px 3px var(--shadow);
     transition: transform 0.18s cubic-bezier(0.16,1,0.3,1), box-shadow 0.18s ease, border-color 0.18s ease; }
 .card:hover { box-shadow: 0 6px 18px var(--shadow); transform: translateY(-1.5px); border-color: var(--border); }
@@ -464,7 +469,7 @@ div[data-baseweb="menu"] li:hover, ul[role="listbox"] li:hover {
 /* ---------- KPI grid ---------- */
 .kpi-grid { display: grid; gap: var(--gap); margin-bottom: 8px; }
 .kpi { position: relative; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 11px; padding: var(--kpi-pad); overflow: hidden;
+    border-radius: 14px; padding: var(--kpi-pad); overflow: hidden;
     transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease; }
 .kpi:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: 0 6px 18px var(--shadow); }
 .kpi::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3.5px; background: var(--border); }
@@ -484,7 +489,7 @@ div[data-baseweb="menu"] li:hover, ul[role="listbox"] li:hover {
     border: 1px solid var(--border); font-size: 10.5px; font-weight: 700; cursor: help; }
 
 /* ---------- Notes / interpretation ---------- */
-.note { border: 1px solid var(--border); border-left-width: 3.5px; border-radius: 10px;
+.note { border: 1px solid var(--border); border-left-width: 3.5px; border-radius: 14px;
     padding: 14px 17px; margin: 12px 0 4px; font-size: var(--fs-note); line-height: 1.65; }
 .note-title { font-size: var(--fs-label); font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
     margin-bottom: 6px; opacity: 1; }
@@ -514,12 +519,19 @@ div[data-baseweb="menu"] li:hover, ul[role="listbox"] li:hover {
 .hdr-chip { display: inline-block; font-size: var(--fs-small); font-weight: 600; padding: 2.5px 8.5px; border-radius: 5px;
     background: var(--surface-sunk); color: var(--text) !important; margin: 0 5px 4px 0; border: 1px solid var(--border); }
 .px-box { text-align: right; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 12px; padding: 13px 17px; box-shadow: 0 1px 3px var(--shadow); }
+    border-radius: 16px; padding: 13px 17px; box-shadow: 0 1px 3px var(--shadow); }
 .px-value { font-family: 'IBM Plex Mono', monospace; font-size: var(--fs-px); font-weight: 700; letter-spacing: -0.02em; }
 .px-chg { font-size: var(--fs-card); font-weight: 600; font-variant-numeric: tabular-nums; }
 .px-meta { font-size: var(--fs-small); color: var(--muted) !important; margin-top: 5px; font-weight: 500; }
-.monogram { width: 46px; height: 46px; border-radius: 10px; display: flex; align-items: center;
+.monogram { width: 48px; height: 48px; border-radius: 14px; display: flex; align-items: center;
     justify-content: center; font-weight: 800; font-size: 16px; border: 1px solid var(--border); }
+.logo-tile { width: 48px; height: 48px; border-radius: 14px; border: 1px solid var(--border);
+    background: #fff; padding: 7px; object-fit: contain; display: block; }
+
+/* On a phone the columns stack, and the conclusion should come before the score. */
+@media (max-width: 640px) {
+  [data-testid="stHorizontalBlock"]:has(.decide-mark) > div:nth-of-type(2) { order: -1; }
+}
 
 /* ---------- 52-week range bar ---------- */
 .rng { margin-top: 10px; }
@@ -862,6 +874,7 @@ def style_fig(fig, height=None, legend="top", margin=None):
             except Exception:
                 pass
     fig.for_each_trace(_style_trace)
+    fig.update_layout(barcornerradius=6)
     return fig
 
 
@@ -888,6 +901,8 @@ class Fmt:
     def money(v, sym="$", dp=2):
         if not _isnum(v):
             return Fmt.NA
+        if sym == "p":        # pence are for share prices; company sums read in pounds
+            v, sym = v / 100.0, "£"
         a = abs(v)
         sign = "-" if v < 0 else ""
         for cut, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
@@ -1013,10 +1028,9 @@ def dividend_facts(info: dict, price):
 
 
 def de_as_ratio(v):
-    """`debtToEquity` comes back as a percentage (e.g. 154.0 = 1.54x)."""
-    if not _isnum(v):
-        return None
-    return v / 100.0 if abs(v) > 5 else v
+    """`debtToEquity` is always a percentage (154.0 = 1.54x, and 2.3 = 0.02x).
+    Guessing by size read a nearly debt-free balance sheet as 2x geared."""
+    return v / 100.0 if _isnum(v) else None
 
 
 # ==============================================================================
@@ -1068,11 +1082,125 @@ def _retry(fn, attempts=2, pause=0.4):
 
 # --- primitives (no Streamlit calls; safe inside threads) ---------------------
 
+# A listing can carry three currencies: the quote (pence in London), the major
+# unit its market cap is stated in (pounds) and the one its accounts are kept in
+# (dollars for Shell, Taiwan dollars for TSMC's New York line). Everything is
+# brought into the quote currency here, once, so nothing downstream divides one
+# currency by another.
+
+MINOR_UNITS = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+
+# Share counts and rates are not money and are never converted.
+NON_CURRENCY_ITEMS = {
+    "Basic Average Shares", "Diluted Average Shares", "Share Issued",
+    "Ordinary Shares Number", "Treasury Shares Number", "Tax Rate For Calcs",
+}
+
+# Stated in the major unit even when the price is quoted in the minor one.
+MAJOR_UNIT_FIELDS = ("marketCap", "trailingEps", "forwardEps", "dividendRate",
+                     "trailingAnnualDividendRate")
+
+ACCOUNT_FIELDS = ("totalRevenue", "ebitda", "totalDebt", "totalCash", "freeCashflow",
+                  "operatingCashflow", "grossProfits", "netIncomeToCommon",
+                  "revenuePerShare", "totalCashPerShare")
+
+
+@lru_cache(maxsize=512)
+def _fx_cached(from_curr: str, to_curr: str, hour: int):
+    rate = CurrencyFX.rate(from_curr, to_curr)
+    if not rate:
+        raise LookupError(f"no {from_curr} to {to_curr} rate")   # failures are not cached
+    return rate
+
+
+def _fx(from_curr: str, to_curr: str):
+    if not from_curr or not to_curr or from_curr == to_curr:
+        return 1.0
+    try:
+        return _fx_cached(from_curr, to_curr, int(time.time() // 3600))
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=512)
+def _accounts_currency_cached(ticker: str, day: int):
+    """The currency the statements are filed in. yfinance's statement frames do
+    not say, but the time-series endpoint behind them does, and unlike the quote
+    endpoint it needs no session crumb."""
+    now = int(time.time())
+    reply = YfData().get(
+        f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}",
+        params={"symbol": ticker, "type": "annualTotalAssets",
+                "period1": now - 4 * 31_536_000, "period2": now})
+    points = reply.json()["timeseries"]["result"][0].get("annualTotalAssets") or []
+    codes = [x.get("currencyCode") for x in points if x and x.get("currencyCode")]
+    if not codes:
+        raise LookupError("no currency on the statements")
+    return codes[-1]
+
+
+def _accounts_currency(ticker: str, info: dict = None):
+    try:
+        return _accounts_currency_cached(ticker, int(time.time() // 86_400))
+    except Exception:
+        return (info or {}).get("financialCurrency")
+
+
+def normalise_quote(raw: dict, accounts_currency: str, rate) -> dict:
+    """Restates a quote snapshot in the quote currency and rebuilds the ratios
+    the provider computed by mixing two currencies. `rate` converts
+    accounts-currency amounts into quote-currency ones; None means unknown, and
+    the accounting figures are withheld rather than shown in the wrong money."""
+    out = dict(raw)
+    quote = out.get("currency")
+    if quote in MINOR_UNITS:
+        for key in MAJOR_UNIT_FIELDS:
+            if _isnum(out.get(key)):
+                out[key] = out[key] * 100
+    if not quote or not accounts_currency or accounts_currency == quote:
+        return out
+
+    for key in ("enterpriseValue", "enterpriseToEbitda", "enterpriseToRevenue",
+                "priceToSalesTrailing12Months", "priceToBook", "bookValue"):
+        out.pop(key, None)
+    if rate is None:
+        for key in ACCOUNT_FIELDS:
+            out.pop(key, None)
+        return out
+    for key in ACCOUNT_FIELDS:
+        if _isnum(out.get(key)):
+            out[key] = out[key] * rate
+
+    mcap, debt, cash = out.get("marketCap"), out.get("totalDebt"), out.get("totalCash")
+    if _isnum(mcap) and (_isnum(debt) or _isnum(cash)):
+        ev = mcap + (debt if _isnum(debt) else 0.0) - (cash if _isnum(cash) else 0.0)
+        out["enterpriseValue"] = ev
+        for key, base in (("enterpriseToEbitda", "ebitda"), ("enterpriseToRevenue", "totalRevenue")):
+            if safe_div(ev, out.get(base)) is not None:
+                out[key] = safe_div(ev, out.get(base))
+    if safe_div(mcap, out.get("totalRevenue")) is not None:
+        out["priceToSalesTrailing12Months"] = safe_div(mcap, out.get("totalRevenue"))
+    de = de_as_ratio(out.get("debtToEquity"))
+    equity = safe_div(debt, de) if de and de > 0 else None
+    shares = pick(out, "impliedSharesOutstanding", "sharesOutstanding")
+    if _isnum(equity) and equity > 0:
+        if safe_div(equity, shares) is not None:
+            out["bookValue"] = safe_div(equity, shares)
+        if safe_div(mcap, equity) is not None:
+            out["priceToBook"] = safe_div(mcap, equity)
+    return out
+
+
 def _fetch_info(ticker: str) -> dict:
     try:
-        return dict(_retry(lambda: yf.Ticker(ticker).info) or {})
+        raw = dict(_retry(lambda: yf.Ticker(ticker).info) or {})
     except Exception:
         return {}
+    quote = raw.get("currency")
+    if not quote:
+        return raw
+    accounts = _accounts_currency(ticker, raw) or quote
+    return normalise_quote(raw, accounts, _fx(accounts, quote))
 
 
 def _fetch_fast_info(ticker: str) -> dict:
@@ -1091,6 +1219,8 @@ def _fetch_fast_info(ticker: str) -> dict:
                 value = getattr(fast, key, None)
             if value is not None:
                 out[key] = value
+        if out.get("currency") in MINOR_UNITS and _isnum(out.get("market_cap")):
+            out["market_cap"] = out["market_cap"] * 100
     except Exception:
         pass
     return out
@@ -1484,41 +1614,71 @@ def _cap_recent_periods(statements: dict, quarterly: bool) -> dict:
             for key, frame in statements.items()}
 
 
+def _convert_frame(df: pd.DataFrame, rate: float) -> pd.DataFrame:
+    if df is None or df.empty or rate == 1.0:
+        return df
+    out = df.copy()
+    for c in out.columns:
+        if c not in NON_CURRENCY_ITEMS:
+            out[c] = pd.to_numeric(out[c], errors="coerce") * rate
+    return out
+
+
+@st.cache_data(max_entries=50, ttl=900, show_spinner=False)
+def load_quote(ticker: str):
+    """The two quote routes, fetched side by side rather than one after the other."""
+    info, fast = parallel_map(lambda fetch: fetch(ticker), [_fetch_info, _fetch_fast_info])
+    return info, fast
+
+
+@st.cache_data(max_entries=50, ttl=3600, show_spinner=False)
+def load_currencies(ticker: str):
+    """(quote currency, accounts currency) for a listing."""
+    info, fast = load_quote(ticker)
+    quote = info.get("currency") or fast.get("currency")
+    return quote, (_accounts_currency(ticker, info) or quote)
+
+
 @st.cache_data(max_entries=50, ttl=3600, show_spinner=False)
 def load_statements(ticker: str, quarterly: bool = False) -> dict:
-    t = yf.Ticker(ticker)
-    out = {}
-    getters = (
-        ("inc", "quarterly_income_stmt" if quarterly else "income_stmt"),
-        ("bs", "quarterly_balance_sheet" if quarterly else "balance_sheet"),
-        ("cf", "quarterly_cash_flow" if quarterly else "cash_flow"),
-    )
-    for key, attr in getters:
+    quote, accounts = load_currencies(ticker)
+
+    def yahoo(attr):
         try:
-            out[key] = _norm_stmt(getattr(t, attr))
+            return _norm_stmt(getattr(yf.Ticker(ticker), attr))
         except Exception:
-            out[key] = pd.DataFrame()
+            return pd.DataFrame()
 
-    # Backfill with SEC statements for annual periods to ensure earlier years (e.g. FY2021, FY2020)
-    # are available if Yahoo only reported the most recent 3-4 years.
-    if not quarterly:
-        try:
-            backup = load_sec_statements(ticker, quarterly=False)
-            if backup and any(isinstance(f, pd.DataFrame) and not f.empty for f in backup.values()):
-                for key in ("inc", "bs", "cf"):
-                    if key in backup and not backup[key].empty:
-                        out[key] = _merge_statements(out.get(key, pd.DataFrame()), backup[key])
-        except Exception as exc:
-            note_error("sec statement merge", exc)
+    prefix = "quarterly_" if quarterly else ""
+    jobs = [lambda a=prefix + name: yahoo(a) for name in ("income_stmt", "balance_sheet", "cash_flow")]
+    # EDGAR is fetched alongside: it backfills older years, and stands in when
+    # Yahoo returns nothing. It reports US GAAP filers in dollars.
+    jobs.append(lambda: load_sec_statements(ticker, quarterly) if accounts in (None, "USD") else {})
+    inc, bs, cf, sec = parallel_map(lambda job: job(), jobs)
+    out = {"inc": inc, "bs": bs, "cf": cf}
+    sec = sec or {}
 
-    if any(not frame.empty for frame in out.values()):
+    rate = _fx(accounts, quote)
+    if rate is None:
+        note_error("statement currency",
+                   LookupError(f"no {accounts} to {quote} rate, so the accounts are not shown"))
+        return {key: pd.DataFrame() for key in out}
+
+    has_yahoo = any(not frame.empty for frame in out.values())
+    has_sec = any(isinstance(f, pd.DataFrame) and not f.empty for f in sec.values())
+    if has_yahoo and has_sec and not quarterly:
+        for key in out:
+            if key in sec and not sec[key].empty:
+                out[key] = _merge_statements(out[key], sec[key])
+    elif not has_yahoo and has_sec:
+        out = {key: sec.get(key, pd.DataFrame()) for key in out}
+
+    if has_yahoo:
         note_source("financial statements", DATA_SOURCE)
-        return _cap_recent_periods(out, quarterly)
-    backup = load_sec_statements(ticker, quarterly)
-    if any(not frame.empty for frame in backup.values()):
+    elif has_sec:
         note_source("financial statements", "SEC EDGAR (XBRL company facts)")
-        return _cap_recent_periods(backup, quarterly)
-    return out
+    out = {key: _convert_frame(frame, rate) for key, frame in out.items()}
+    return _cap_recent_periods(out, quarterly)
 
 
 @st.cache_data(max_entries=50, ttl=900, show_spinner=False)
@@ -2583,14 +2743,27 @@ SECTOR_COST_NOTES = {
 # --- Company facade ---------------------------------------------------------
 
 def ttm_from_quarters(df_q: pd.DataFrame) -> pd.DataFrame:
-    """Trailing-twelve-month flow statement: the last four reported quarters
-    summed. Returned as a one-row frame stamped with the latest quarter end."""
-    if df_q is None or df_q.empty:
+    """Trailing-twelve-month statement from four consecutive quarters. Flows are
+    summed; closing balances, share counts and tax rates are levels, so summing
+    them would report four times the shares and an 80% tax rate. Fewer than four
+    consecutive quarters is not a year, and returns nothing."""
+    if df_q is None or len(df_q) < 4:
         return pd.DataFrame()
     tail = df_q.tail(4)
-    if tail.empty:
+    ends = pd.to_datetime(tail.index)
+    if any(not 75 <= (b - a).days <= 105 for a, b in zip(ends[:-1], ends[1:])):
         return pd.DataFrame()
-    return pd.DataFrame([tail.sum(min_count=1)], index=[tail.index[-1]])
+    row = tail.sum(min_count=4)
+    for c in tail.columns:
+        if c == "End Cash Position":
+            row[c] = tail[c].iloc[-1]
+        elif c == "Beginning Cash Position":
+            row[c] = tail[c].iloc[0]
+        elif c == "Tax Rate For Calcs" or c.endswith("Average Shares"):
+            row[c] = tail[c].mean()
+        elif c in NON_CURRENCY_ITEMS:
+            row[c] = tail[c].iloc[-1]
+    return pd.DataFrame([row], index=[tail.index[-1]])
 
 
 # The metrics a healthy quote response carries. When most of them are absent the
@@ -2623,8 +2796,7 @@ class Company:
 
     def __init__(self, ticker: str):
         self.ticker = (ticker or "").upper().strip()
-        self._raw = load_info(self.ticker) if self.ticker else {}
-        self._fast = load_fast_info(self.ticker) if self.ticker else {}
+        self._raw, self._fast = load_quote(self.ticker) if self.ticker else ({}, {})
         self.derived = set()
 
     # -- quote assembly ------------------------------------------------------
@@ -2721,7 +2893,11 @@ class Company:
         cash = latest(bs, "Cash And Cash Equivalents")
         cur_assets, cur_liab = latest(bs, "Current Assets"), latest(bs, "Current Liabilities")
         eps = latest(inc, "Diluted EPS", "Basic EPS")
-        if not _isnum(eps) and _isnum(net_income) and _isnum(shares) and shares:
+        # A depositary receipt stands for several ordinary shares, so the filed
+        # EPS does not match the quoted price; earnings per quoted share does.
+        filed = latest(bs, "Ordinary Shares Number", "Share Issued")
+        mismatched = _isnum(filed) and _isnum(shares) and shares and abs(filed / shares - 1) > 0.2
+        if (mismatched or not _isnum(eps)) and _isnum(net_income) and _isnum(shares) and shares:
             eps = net_income / shares
         fcf = latest(cf, "Free Cash Flow")
         if not _isnum(fcf):
@@ -2742,6 +2918,8 @@ class Company:
         put("returnOnAssets", safe_div(net_income, assets))
         put("currentRatio", safe_div(cur_assets, cur_liab))
         put("bookValue", safe_div(equity, shares))
+        put("dividendRate", safe_div(abs(latest(cf, "Cash Dividends Paid")), shares)
+            if _isnum(latest(cf, "Cash Dividends Paid")) else None)
         de = safe_div(debt, equity)
         put("debtToEquity", de * 100 if de is not None else None)   # reported as a percentage
         put("trailingPE", safe_div(price, eps) if _isnum(eps) and eps > 0 else None)
@@ -2830,8 +3008,27 @@ class Company:
 
     @property
     def shares(self):
-        v = pick(self.info, "sharesOutstanding", "impliedSharesOutstanding")
+        """Every share class. Dividing equity value by one listed class alone
+        overstates the value of each share (Alphabet, Berkshire)."""
+        v = pick(self.info, "impliedSharesOutstanding", "sharesOutstanding")
+        implied = safe_div(self.info.get("marketCap"), self.price)
+        if _isnum(implied) and (not _isnum(v) or implied > v * 1.05):
+            return float(implied)
         return float(v) if _isnum(v) and v > 0 else None
+
+    @cached_property
+    def is_lender(self):
+        """Banks, insurers and balance-sheet lenders. Debt is their raw
+        material, so EV multiples, leverage ratios, Altman Z and a cash flow DCF
+        all mislead. Payment networks in the same sector are not caught."""
+        industry = str(self.info.get("industry") or "").lower()
+        if "bank" in industry:
+            return True
+        if industry.startswith(("insurance", "capital markets", "mortgage finance")):
+            return "broker" not in industry
+        # The quote endpoint is often throttled; the accounts still say.
+        return ("Net Interest Income" in self.inc.columns and not self.bs.empty
+                and "Current Assets" not in self.bs.columns)
 
     @property
     def market_cap(self):
@@ -3047,9 +3244,10 @@ class Valuation:
             cur *= (1 + g2)
             flows.append(cur)
         n = len(flows)
-        pv_flows = [f / ((1 + wacc) ** (i + 1)) for i, f in enumerate(flows)]
+        # Cash arrives through each year, not on its last day (mid-year convention).
+        pv_flows = [f / ((1 + wacc) ** (i + 0.5)) for i, f in enumerate(flows)]
         terminal = flows[-1] * (1 + terminal_g) / (wacc - terminal_g)
-        pv_terminal = terminal / ((1 + wacc) ** n)
+        pv_terminal = terminal / ((1 + wacc) ** (n - 0.5))
         ev = sum(pv_flows) + pv_terminal
         equity = ev - (net_debt or 0)
         return {
@@ -3085,6 +3283,16 @@ class Valuation:
             else:
                 hi = mid
         return (lo + hi) / 2
+
+    @staticmethod
+    def to_fcff(fcf, interest, tax_rate, sbc):
+        """Cash flow to the whole firm, which is what WACC discounts and net
+        debt is taken from. Reported free cash flow is after interest, so the
+        after-tax interest goes back; stock pay is a cost the cash flow omits."""
+        if not _isnum(fcf):
+            return 0.0
+        return (fcf + (abs(interest) * (1 - tax_rate) if _isnum(interest) else 0.0)
+                - (abs(sbc) if _isnum(sbc) else 0.0))
 
     @staticmethod
     def graham_number(eps, bvps):
@@ -3362,18 +3570,23 @@ def build_scorecard(co: Company, extras: dict) -> dict:
 
     de = de_as_ratio(i.get("debtToEquity"))
     nd_ebitda = safe_div(co.net_debt, i.get("ebitda"))
+    # Debt with no earnings to repay it is the worst case, not "negative leverage".
+    no_earnings = _isnum(i.get("ebitda")) and i.get("ebitda") <= 0
+    if no_earnings:
+        nd_ebitda = None
     pillars.append(Pillar("Financial health", 0.20, [
         ("Current ratio", Fmt.ratio(i.get("currentRatio")), scale(i.get("currentRatio"), 0.8, 2.5)),
         ("Debt / equity", Fmt.ratio(de), scale(de, 2.5, 0.2)),
-        ("Net debt / EBITDA", Fmt.ratio(nd_ebitda), scale(nd_ebitda, 4.0, 0.0)),
+        ("Net debt / EBITDA", "no EBITDA" if no_earnings and co.net_debt > 0 else Fmt.ratio(nd_ebitda),
+         0.0 if no_earnings and co.net_debt > 0 else scale(nd_ebitda, 4.0, 0.0)),
         ("Altman Z", Fmt.ratio(extras.get("z_score"), suffix=""), scale(extras.get("z_score"), 1.1, 3.5)),
         ("Interest cover", Fmt.ratio(extras.get("interest_cover")), scale(extras.get("interest_cover"), 1.0, 12.0)),
     ]))
 
     pillars.append(Pillar("Growth", 0.20, [
-        ("Revenue CAGR (3y)", Fmt.as_pct(extras.get("rev_cagr")), scale((extras.get("rev_cagr") or 0) * 100 if extras.get("rev_cagr") is not None else None, 0, 20)),
+        ("Revenue CAGR", Fmt.as_pct(extras.get("rev_cagr")), scale((extras.get("rev_cagr") or 0) * 100 if extras.get("rev_cagr") is not None else None, 0, 20)),
         ("Earnings growth", Fmt.as_pct(i.get("earningsGrowth")), scale((i.get("earningsGrowth") or 0) * 100 if _isnum(i.get("earningsGrowth")) else None, -10, 25)),
-        ("FCF CAGR (3y)", Fmt.as_pct(extras.get("fcf_cagr")), scale((extras.get("fcf_cagr") or 0) * 100 if extras.get("fcf_cagr") is not None else None, -5, 15)),
+        ("FCF CAGR", Fmt.as_pct(extras.get("fcf_cagr")), scale((extras.get("fcf_cagr") or 0) * 100 if extras.get("fcf_cagr") is not None else None, -5, 15)),
     ]))
 
     pillars.append(Pillar("Momentum & quality", 0.15, [
@@ -3384,6 +3597,25 @@ def build_scorecard(co: Company, extras: dict) -> dict:
         ("52-week position", Fmt.as_pct(extras.get("range_pos")), scale((extras.get("range_pos") or 0) * 100 if extras.get("range_pos") is not None else None, 0, 100)),
         ("Cash conversion", Fmt.ratio(extras.get("cash_conversion")), scale(extras.get("cash_conversion"), 0.5, 1.5)),
     ]))
+
+    if co.is_lender:
+        pb = i.get("priceToBook")
+        ta = co.bs["Total Assets"].iloc[-1] if "Total Assets" in co.bs.columns else None
+        eq = co.bs["Stockholders Equity"].iloc[-1] if "Stockholders Equity" in co.bs.columns else None
+        eq_assets = safe_div(eq, ta)
+        by_name = {p.name: p for p in pillars}
+        unfit = {"FCF yield", "EV/EBITDA", "FCF CAGR", "Cash conversion", "Piotroski F"}
+        for p in pillars:
+            p.drivers = [d for d in p.drivers if d[0] not in unfit]
+        by_name["Valuation"].drivers.append(("Price / book", Fmt.ratio(pb), scale(pb, 3.0, 0.8)))
+        by_name["Financial health"].drivers = [
+            ("Return on assets", Fmt.as_pct(i.get("returnOnAssets")),
+             scale(i.get("returnOnAssets") * 100 if _isnum(i.get("returnOnAssets")) else None, 0.3, 1.5)),
+            ("Equity / assets", Fmt.as_pct(eq_assets),
+             scale(eq_assets * 100 if eq_assets is not None else None, 5, 12)),
+        ]
+        by_name["Profitability"].drivers = [d for d in by_name["Profitability"].drivers
+                                            if d[0] in ("Return on equity", "Net margin")]
 
     scored = [p for p in pillars if p.score is not None]
     wsum = sum(p.weight for p in scored)
@@ -3440,6 +3672,8 @@ def quality_flags(co: Company, extras: dict) -> list:
     rr = extras.get("receivable_gap")
     add("Receivables vs revenue", "na" if rr is None else ("pass" if rr <= 0.05 else "warn" if rr <= 0.15 else "fail"),
         Fmt.as_pct(rr, signed=True), "Receivables growing materially faster than revenue can signal looser credit terms pulling sales forward.")
+    if co.is_lender:
+        out = [f for f in out if f["label"] == "Share count"]
     return out
 
 
@@ -4061,6 +4295,14 @@ MODULE_LABELS = [f"{i:02d}. {name}" for i, (name, _) in enumerate(MODULES)]
 LABEL_BY_NAME = dict(zip([n for n, _ in MODULES], MODULE_LABELS))
 NAME_BY_LABEL = dict(zip(MODULE_LABELS, [n for n, _ in MODULES]))
 MODULE_HELP = {f"{i:02d}. {n}": h for i, (n, h) in enumerate(MODULES)}
+MODULE_GROUPS = [
+    ("Overview", ["Executive Dashboard", "Guide & Method"]),
+    ("Fundamentals", ["Key Statistics", "Financial Statements", "Cash Flow Quality", "Capital Allocation",
+                      "Solvency & Debt", "Dilution & Owner Earnings", "Estimates & Revisions"]),
+    ("Valuation & risk", ["Intrinsic Valuation", "Peer Comparables", "Compare Companies", "Risk & Scenarios"]),
+    ("Market", ["Technical Analysis", "Price & Capital Dynamics", "Market Leaders"]),
+    ("My money", ["Portfolio", "Investment Simulator"]),
+]
 
 
 # Built from the exchange map, so every venue yfinance can reach is selectable.
@@ -4265,11 +4507,26 @@ def render_smart_nav(current_view: str, co: Company, extras: dict):
 
 
 def monogram(name: str) -> str:
-    """Initials tile used in place of a remote logo lookup. Third-party logo
-    services fail often enough (and add a blocking request) that a rendered
-    monogram is both faster and more reliable."""
+    """Initials tile, used when no logo is available."""
     words = [w for w in re.split(r"[^A-Za-z0-9]+", name or "") if w]
     return ("".join(w[0] for w in words[:2]) or "?").upper()
+
+
+@st.cache_data(max_entries=200, ttl=86400, show_spinner=False)
+def load_logo(website: str):
+    """The company's icon as a data URI, found by its web domain. Fetched by the
+    app rather than the browser, so a missing one never shows a broken image."""
+    host = (urllib.parse.urlparse(website or "").hostname or "").lower().removeprefix("www.")
+    if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host):
+        return None
+    try:
+        with urllib.request.urlopen(f"https://icons.duckduckgo.com/ip3/{host}.ico", timeout=3) as r:
+            kind, body = r.headers.get_content_type(), r.read(200_000)
+    except Exception:
+        return None
+    if not kind.startswith("image/") or len(body) < 100:
+        return None
+    return f"data:{kind};base64,{base64.b64encode(body).decode()}"
 
 
 with st.sidebar:
@@ -4333,19 +4590,21 @@ with st.sidebar:
         filtered_labels = MODULE_LABELS
 
     cur_module = st.session_state.get("module", MODULE_LABELS[1])
-    if cur_module in filtered_labels:
-        default_radio_idx = filtered_labels.index(cur_module)
-    else:
-        default_radio_idx = 0
 
-    def _on_module_change():
-        st.session_state.module = st.session_state["mod_picker"]
+    def _on_module_change(key):
+        st.session_state.module = st.session_state[key]
         st.session_state["_export"] = False
 
-    module = st.radio("Module", filtered_labels, index=default_radio_idx,
-                      key="mod_picker", on_change=_on_module_change,
-                      label_visibility="collapsed")
-    st.session_state.module = module
+    for gi, (group, names) in enumerate(MODULE_GROUPS):
+        labels = [lbl for lbl in filtered_labels if NAME_BY_LABEL[lbl] in names]
+        if not labels:
+            continue
+        key = f"modgroup_{gi}"
+        st.session_state[key] = cur_module if cur_module in labels else None
+        st.markdown(f"<div class='side-group'>{group}</div>", unsafe_allow_html=True)
+        st.radio(group, labels, index=None, key=key, on_change=_on_module_change, args=(key,),
+                 label_visibility="collapsed")
+    module = st.session_state.module = cur_module
     view = NAME_BY_LABEL[module]
     st.caption(MODULE_HELP.get(module, ""))
 
@@ -4358,19 +4617,17 @@ with st.sidebar:
     currency_mode = st.selectbox("Display currency", ["Native", "USD", "EUR", "VND", "GBP", "JPY"],
                                  index=0, key="currency_mode")
 
-    st.markdown("<div class='side-group'>Presentation</div>", unsafe_allow_html=True)
-    st.selectbox("Theme", list(THEMES.keys()), key="theme")
-    st.checkbox("Expand figure explanations by default", key="explain_open")
-
-    st.markdown("<div class='side-group'>Data & keep-alive</div>", unsafe_allow_html=True)
-    if st.button("Refresh market data", **FILL_BTN,
-                 help="Clears every cached response and refetches on the next render."):
-        st.cache_data.clear()
-        st.rerun()
-    auto_ref = st.selectbox("Browser auto-refresh", ["Off", "15 min", "1 hour", "6 hours"],
-                            key="auto_refresh",
-                            help="Optionally reloads an open browser tab on a timer. Streamlit Cloud is also "
-                                 "kept awake automatically every 6 hours via GitHub Actions.")
+    with st.expander("Settings", expanded=False):
+        st.selectbox("Theme", list(THEMES.keys()), key="theme")
+        st.checkbox("Expand figure explanations by default", key="explain_open")
+        if st.button("Refresh market data", **FILL_BTN,
+                     help="Clears every cached response and refetches on the next render."):
+            st.cache_data.clear()
+            st.rerun()
+        auto_ref = st.selectbox("Browser auto-refresh", ["Off", "15 min", "1 hour", "6 hours"],
+                                key="auto_refresh",
+                                help="Optionally reloads an open browser tab on a timer. Streamlit Cloud is also "
+                                     "kept awake automatically every 6 hours via GitHub Actions.")
     st.caption(f"Source: {DATA_SOURCE} · rendered {datetime.now():%d %b %Y %H:%M}")
 
     st.markdown(f"<div class='foot' style='margin-top:18px'>Built by Minh Phu Dinh<br>"
@@ -4425,7 +4682,8 @@ if view == "Guide & Method":
 <i>Figure 5.2</i> (section 5, second exhibit), and every figure has a "how to read this" note covering
 what it shows, how to read it and why it matters.<br><br>
 <b>Consistent units.</b> All monetary figures are converted into your selected display currency using a
-live FX rate; if a rate cannot be fetched, the app says so and leaves the figures in the native currency
+live FX rate. Accounts filed in another currency than the shares trade in are restated at today's rate, for
+past years too; if a rate cannot be fetched, the app says so and leaves the figures in the native currency
 rather than silently applying a 1:1 rate.<br><br>
 <b>Stated basis.</b> Statements are labelled Annual, Quarterly or TTM. TTM sums the last four reported
 quarters for flow items and uses the most recent quarter-end for balance sheet items.<br><br>
@@ -4442,7 +4700,9 @@ equity risk premium you control, the company's reported beta, and an after-tax c
 market values of equity and debt.<br><br>
 <b>DCF shape.</b> Three phases — an explicit high-growth stage, a fade stage that converges toward the
 terminal rate, then Gordon growth in perpetuity. The share of value coming from the terminal figure is
-always shown, because a model where 90% of value sits beyond the forecast horizon deserves less weight.<br><br>
+always shown, because a model where 90% of value sits beyond the forecast horizon deserves less weight.
+It discounts cash flow to the firm (free cash flow plus after-tax interest, less stock pay unless you switch
+that off) with cash arriving mid-year. Banks and insurers are valued on justified price-to-book instead.<br><br>
 <b>Scores.</b> The composite score is a weighted average of five pillars, each an average of the
 sub-metrics that could be computed. Missing inputs are skipped and weights renormalise. It is a
 screening aid, not a recommendation.<br><br>
@@ -4505,33 +4765,20 @@ else:
     fx_line = (f"Reported in <b>{native_currency}</b> · shown in <b>{target_currency}</b> at "
                f"<b>{rate_text}</b>" + (f" · via {fx_source}" if fx_source else ""))
 
-extras = compute_extras(co)
+accounts_currency = load_currencies(co.ticker)[1]
+if accounts_currency and accounts_currency != native_currency:
+    fx_line += f" · accounts filed in <b>{accounts_currency}</b>, restated at today's rate"
 
-# --- Terminal Breadcrumb & Status Bar -----------------------------------------
-st.markdown(
-    f"<div class='terminal-bar'>"
-    f"<div class='terminal-crumbs'>"
-    f"<span class='crumb-brand'>{APP_NAME}</span>"
-    f"<span class='crumb-sep'>/</span>"
-    f"<span class='crumb-active'>{module}</span>"
-    f"</div>"
-    f"<div class='terminal-tags'>"
-    f"<span class='crumb-chip'>{co.ticker}</span>"
-    f"<span class='crumb-chip'>{target_currency}</span>"
-    f"<span class='crumb-basis'>{basis}</span>"
-    f"<span class='crumb-chip'>{period_label}</span>"
-    f"<span class='crumb-chip'>{st.session_state.theme}</span>"
-    f"<span class='crumb-live'>LIVE DATA</span>"
-    f"</div>"
-    f"</div>",
-    unsafe_allow_html=True)
+extras = compute_extras(co)
 
 # --- Header ------------------------------------------------------------------
 h_left, h_right = st.columns([3, 1.15], vertical_alignment="center")
 with h_left:
     lg, txt = st.columns([1, 9], vertical_alignment="center")
     with lg:
-        st.markdown(f"<div class='monogram' style='background:{T['neu_bg']};color:{T['accent']}'>"
+        logo = load_logo(info.get("website"))
+        st.markdown(f"<img class='logo-tile' src='{logo}' alt=''>" if logo else
+                    f"<div class='monogram' style='background:{T['neu_bg']};color:{T['accent']}'>"
                     f"{monogram(co.name)}</div>", unsafe_allow_html=True)
     with txt:
         st.markdown(
@@ -4541,6 +4788,7 @@ with h_left:
             f"<span class='hdr-chip'>{co.sector}</span>"
             f"<span class='hdr-chip'>{co.industry}</span>"
             f"<span class='hdr-chip'>{info.get('exchange', Fmt.NA)}</span>"
+            f"<span class='hdr-chip'>{basis} · {target_currency}</span>"
             f"<span class='hdr-fx'>{fx_line}</span></div>",
             unsafe_allow_html=True)
 
@@ -4582,15 +4830,6 @@ if co.derived:
 
 
 # --- Shared helpers for the modules ------------------------------------------
-
-# Share counts and rates live in the statements alongside monetary items;
-# multiplying them by an FX rate (as the previous version did wholesale) turns a
-# share count into nonsense. These columns are left untouched on conversion.
-NON_CURRENCY_ITEMS = {
-    "Basic Average Shares", "Diluted Average Shares", "Share Issued",
-    "Ordinary Shares Number", "Treasury Shares Number", "Tax Rate For Calcs",
-}
-
 
 def to_display(df: pd.DataFrame, rate: float) -> pd.DataFrame:
     if df is None or df.empty or rate == 1.0:
@@ -4646,7 +4885,7 @@ if view == "Executive Dashboard":
         total = scorecard["total"]
         band_colour = (T["success"] if (total or 0) >= 65 else T["warning"] if (total or 0) >= 40 else T["danger"])
         st.markdown(
-            f"<div class='card'><div class='eyebrow'>Composite screen</div>"
+            f"<div class='card decide-mark'><div class='eyebrow'>Composite screen</div>"
             f"<div class='verdict' style='margin-top:8px'>"
             f"<div><div class='verdict-score' style='color:{band_colour}'>"
             f"{'—' if total is None else f'{total:.0f}'}"
@@ -4726,6 +4965,101 @@ if view == "Executive Dashboard":
                 elif range_pos < 0.2: res.append("The stock is languishing near its 52-week lows.")
             return " ".join(res)
 
+        ranked = sorted((p for p in scorecard["pillars"] if p.score is not None), key=lambda p: p.score)
+        flags = [f["label"].lower() for f in quality_flags(co, extras) if f["state"] == "fail"]
+        price_line = (f"P/E {Fmt.ratio(pe)}" if _isnum(pe) and pe > 0 else "no earnings to price")
+        if co.is_lender:
+            price_line += f", price to book {Fmt.ratio(info.get('priceToBook'))}"
+        elif fcf_yield is not None:
+            price_line += f", free cash flow yield {Fmt.as_pct(fcf_yield)}"
+        business = f"return on equity {Fmt.as_pct(info.get('returnOnEquity'))}"
+        if not co.is_lender:
+            business += f", operating margin {Fmt.as_pct(info.get('operatingMargins'))}"
+        if rev_cagr is not None:
+            business += f", revenue {Fmt.as_pct(rev_cagr, signed=True)} a year"
+        headline = (f"{ranked[-1].name} is the strength ({ranked[-1].score:.0f}/100); "
+                    f"{ranked[0].name.lower()} is the drag ({ranked[0].score:.0f}/100)."
+                    if ranked else "Too many inputs are missing to judge.")
+        note(f"""
+**{headline}**
+
+- **You pay:** {price_line}.
+- **You get:** {business}.
+- **Check first:** {', '.join(flags) if flags else 'no quality test failed'}.
+""", tone="pos" if (total or 0) >= 65 else "warn" if (total or 0) >= 40 else "neg", title="Bottom line")
+        n1, n2 = st.columns(2)
+        n1.button("Test the valuation →", key="bl_val", on_click=switch_module,
+                  args=("Intrinsic Valuation",), **FILL_BTN)
+        n2.button("Compare with peers →", key="bl_peers", on_click=switch_module,
+                  args=("Peer Comparables",), **FILL_BTN)
+
+    # --- What you pay, what you get --------------------------------------------
+    ev = info.get("enterpriseValue")
+    fcf_yield = safe_div(co.base_fcf, co.market_cap)
+    div_facts = dividend_facts(info, co.price)
+    div_y = div_facts["yield"]
+    nd_ebitda = safe_div(co.net_debt, info.get("ebitda"))
+    rev_cagr = extras.get("rev_cagr")
+
+    def _pct100(v):
+        return v * 100 if _isnum(v) else None
+
+    market_cap_card = {"label": "Market cap", "value": Fmt.money(conv(co.market_cap, fx), sym),
+                       "sub": f"Enterprise value {Fmt.money(conv(ev, fx), sym)}" if not co.is_lender else "Equity value",
+                       "tone": "flat", "help": "Share price times shares outstanding."}
+    pe_card = {"label": "Trailing P/E", "value": Fmt.ratio(info.get("trailingPE")),
+               "sub": f"Forward {Fmt.ratio(info.get('forwardPE'))}",
+               "tone": tone_for(info.get("trailingPE"), 18, 35, higher_better=False),
+               "help": "Price paid per unit of last year's earnings."}
+    dividend_card = {"label": "Dividend yield", "value": Fmt.as_pct(div_facts["yield"]),
+                     "sub": (f"Ex-dividend {Fmt.date(div_facts['ex_date'])}" if div_facts["ex_date"]
+                             else f"Payout {Fmt.as_pct(div_facts['payout'])}"), "tone": "flat",
+                     "help": "Annual dividend per share divided by the current price."}
+    roe_card = {"label": "Return on equity", "value": Fmt.as_pct(info.get("returnOnEquity")),
+                "sub": f"ROA {Fmt.as_pct(info.get('returnOnAssets'))}",
+                "tone": tone_for(_pct100(info.get("returnOnEquity")), 15, 5),
+                "help": "Profit generated per unit of shareholder capital."}
+    growth_card = {"label": "Revenue growth", "value": Fmt.as_pct(rev_cagr, signed=True),
+                   "sub": "A year, over the reported history", "tone": tone_for(_pct100(rev_cagr), 8, 2),
+                   "help": "Compound annual growth of revenue."}
+
+    if co.is_lender:
+        pay = [market_cap_card, pe_card,
+               {"label": "Price / book", "value": Fmt.ratio(info.get("priceToBook")),
+                "sub": "The main yardstick for lenders", "tone": tone_for(info.get("priceToBook"), 1.2, 2.5, higher_better=False)},
+               dividend_card]
+        get = [roe_card,
+               {"label": "Net margin", "value": Fmt.as_pct(info.get("profitMargins")), "sub": "Profit over revenue",
+                "tone": tone_for(_pct100(info.get("profitMargins")), 20, 10)},
+               growth_card]
+    else:
+        pay = [market_cap_card, pe_card,
+               {"label": "EV / EBITDA", "value": Fmt.ratio(info.get("enterpriseToEbitda")),
+                "sub": "Capital-structure neutral",
+                "tone": tone_for(info.get("enterpriseToEbitda"), 10, 20, higher_better=False),
+                "help": "Enterprise value against cash operating earnings."},
+               {"label": "FCF yield", "value": Fmt.as_pct(fcf_yield), "sub": f"FCF {Fmt.money(conv(co.base_fcf, fx), sym)}",
+                "tone": tone_for(_pct100(fcf_yield), 5, 2),
+                "help": "Free cash flow divided by market cap: the cash return at today's price."},
+               dividend_card]
+        get = [roe_card,
+               {"label": "Operating margin", "value": Fmt.as_pct(info.get("operatingMargins")),
+                "sub": f"Gross {Fmt.as_pct(info.get('grossMargins'))}",
+                "tone": tone_for(_pct100(info.get("operatingMargins")), 15, 3),
+                "help": "Profit from core operations as a share of revenue."},
+               growth_card,
+               {"label": "Net debt / EBITDA",
+                "value": "Net cash" if co.net_debt < 0 else Fmt.ratio(nd_ebitda),
+                "sub": f"Current ratio {Fmt.ratio(info.get('currentRatio'))}",
+                "tone": "good" if co.net_debt < 0 else tone_for(nd_ebitda, 2, 4, higher_better=False),
+                "help": "Years of cash earnings needed to repay net debt."}]
+
+    subhead("What you pay")
+    kpi_grid(pay, min_width=170)
+    subhead("What you get")
+    kpi_grid(get, min_width=170)
+
+    with st.expander("Full commentary on the numbers", expanded=False):
         note(f"""
 **{co.name}** is a {co.industry.lower() if co.industry != Fmt.NA else 'diversified'} business in the
 {co.sector} sector, capitalised at **{Fmt.money(conv(co.market_cap, fx), sym)}** and trading at
@@ -4745,46 +5079,6 @@ Current ratio is {Fmt.ratio(info.get('currentRatio')) if _isnum(info.get('curren
 {'However, it is heavily dragged down by **' + weakest.name + f'** ({weakest.score:.0f}/100) — this is the most critical area to investigate.' if weakest else ''}
 """, tone="pos" if (total or 0) >= 65 else "warn" if (total or 0) >= 40 else "neg",
              title="What the numbers say")
-
-    # --- Headline KPI strip ---------------------------------------------------
-    ev = info.get("enterpriseValue")
-    fcf_yield = safe_div(co.base_fcf, co.market_cap)
-    div_facts = dividend_facts(info, co.price)
-    div_y = div_facts["yield"]
-    nd_ebitda = safe_div(co.net_debt, info.get("ebitda"))
-    kpi_grid([
-        {"label": "Market cap", "value": Fmt.money(conv(co.market_cap, fx), sym),
-         "sub": f"Enterprise value {Fmt.money(conv(ev, fx), sym)}", "tone": "flat",
-         "help": "Share price times shares outstanding: the value of the equity alone."},
-        {"label": "Trailing P/E", "value": Fmt.ratio(info.get("trailingPE")),
-         "sub": f"Forward {Fmt.ratio(info.get('forwardPE'))}",
-         "tone": tone_for(info.get("trailingPE"), 18, 35, higher_better=False),
-         "help": "Price paid per unit of last year's earnings."},
-        {"label": "EV / EBITDA", "value": Fmt.ratio(info.get("enterpriseToEbitda")),
-         "sub": "Capital-structure neutral", "tone": tone_for(info.get("enterpriseToEbitda"), 10, 20, higher_better=False),
-         "help": "Enterprise value against cash operating earnings; comparable across different debt levels."},
-        {"label": "FCF yield", "value": Fmt.as_pct(fcf_yield),
-         "sub": f"FCF {Fmt.money(conv(co.base_fcf, fx), sym)}",
-         "tone": tone_for((fcf_yield or 0) * 100 if fcf_yield is not None else None, 5, 2),
-         "help": "Free cash flow divided by market cap: the cash return at today's price."},
-        {"label": "Return on equity", "value": Fmt.as_pct(info.get("returnOnEquity")),
-         "sub": f"ROA {Fmt.as_pct(info.get('returnOnAssets'))}",
-         "tone": tone_for((info.get("returnOnEquity") or 0) * 100 if _isnum(info.get("returnOnEquity")) else None, 15, 5),
-         "help": "Profit generated per unit of shareholder capital."},
-        {"label": "Operating margin", "value": Fmt.as_pct(info.get("operatingMargins")),
-         "sub": f"Gross {Fmt.as_pct(info.get('grossMargins'))}",
-         "tone": tone_for((info.get("operatingMargins") or 0) * 100 if _isnum(info.get("operatingMargins")) else None, 15, 3),
-         "help": "Profit from core operations as a share of revenue."},
-        {"label": "Net debt / EBITDA", "value": Fmt.ratio(nd_ebitda),
-         "sub": f"Current ratio {Fmt.ratio(info.get('currentRatio'))}",
-         "tone": tone_for(nd_ebitda, 2, 4, higher_better=False),
-         "help": "Years of cash earnings needed to repay net debt."},
-        {"label": "Dividend yield", "value": Fmt.as_pct(div_y),
-         "sub": (f"Ex-dividend {Fmt.date(div_facts['ex_date'])}" if div_facts["ex_date"]
-                 else f"Payout {Fmt.as_pct(div_facts['payout'])}"), "tone": "flat",
-         "help": "Annual dividend per share divided by the current price. Derived from the dividend "
-                 "rate rather than the reported yield field, which is inconsistent between data versions."},
-    ])
 
     tabs = st.tabs(["Growth & margins", "Valuation", "Returns", "Balance sheet",
                     "Quality flags", "Dividends", "Profile"])
@@ -7091,280 +7385,324 @@ buyback announcement does not.
 
 # ==============================================================================
 elif view == "Intrinsic Valuation":
-    section("Discounted cash flow",
-            "What the business is worth on its own cash generation, independent of what the market happens "
-            "to pay for it today.")
-
-    # --- Assumption defaults, derived rather than hardcoded --------------------
-    rf = load_risk_free_rate()
-    beta = info.get("beta") if _isnum(info.get("beta")) else 1.0
-    inc_a, bs_a, cf_a = co.inc, co.bs, co.cf
-    tax_rate = 0.21
-    if not inc_a.empty and {"Tax Provision", "Pretax Income"}.issubset(inc_a.columns):
-        pretax, taxp = last(inc_a, "Pretax Income"), last(inc_a, "Tax Provision")
-        if _isnum(pretax) and pretax and _isnum(taxp):
-            tax_rate = float(np.clip(taxp / pretax, 0.0, 0.40))
-    cost_debt = 0.05
-    int_exp = last(inc_a, "Interest Expense")
-    tot_debt = info.get("totalDebt") or last(bs_a, "Total Debt")
-    if _isnum(int_exp) and _isnum(tot_debt) and tot_debt:
-        cost_debt = float(np.clip(abs(int_exp) / tot_debt, 0.005, 0.20))
-
-    c_in, c_out = st.columns([1, 2.15], vertical_alignment="top")
-
-    with c_in:
-        st.markdown("<div class='eyebrow'>Assumptions</div>", unsafe_allow_html=True)
-        erp = st.slider("Equity risk premium (%)", 3.0, 8.0, 5.0, 0.25,
-                        help="The extra annual return investors demand for holding equities over government bonds.") / 100
-        wacc_auto, cost_equity, w_e, w_d = Valuation.capm_wacc(
-            beta, rf, erp, cost_debt, tax_rate, co.market_cap, info.get("totalDebt") or 0)
-        wacc_auto = float(np.clip(wacc_auto, 0.04, 0.20))
-        wacc = st.slider("Discount rate / WACC (%)", 4.0, 20.0, round(wacc_auto * 100, 1), 0.1,
-                         help="Pre-filled from CAPM using the live 10-year yield, the reported beta and the "
-                              "company's own after-tax cost of debt.") / 100
-
-        rev_g = info.get("revenueGrowth") if _isnum(info.get("revenueGrowth")) else None
-        earn_g = info.get("earningsGrowth") if _isnum(info.get("earningsGrowth")) else None
-        hist_g = extras.get("rev_cagr")
-        candidates = [g for g in (rev_g, earn_g, hist_g) if g is not None]
-        suggested = float(np.clip(np.median(candidates) if candidates else 0.05, 0.0, 0.15))
-        g1 = st.slider("Stage 1 growth (%)", -10.0, 40.0, round(suggested * 100, 1), 0.5,
-                       help="Free cash flow growth during the explicit forecast.") / 100
-        years1 = st.slider("Stage 1 length (years)", 3, 10, 5)
-        term_g = st.slider("Terminal growth (%)", 0.0, 4.0, 2.5, 0.1,
-                           help="Perpetual growth after the fade. Must stay below long-run nominal GDP.") / 100
-        g2 = (g1 + term_g) / 2  # fade stage: converges from stage 1 toward the terminal rate
-
-        fcf_choice = segmented("Starting cash flow", ["Latest", "Normalised", "Custom"], key="fcf_basis",
-                               help="Normalised uses the median free cash flow across reported years, which "
-                                    "avoids anchoring the whole model on one unusually good or bad year.")
-        base_latest = (co.base_fcf or 0) * fx
-        base_norm = (co.normalised_fcf or 0) * fx
-        if fcf_choice == "Latest":
-            base_fcf = base_latest
-        elif fcf_choice == "Normalised":
-            base_fcf = base_norm
-        else:
-            base_fcf = st.number_input(f"Free cash flow ({sym})", value=float(base_latest), step=float(abs(base_latest) / 20 or 1.0))
-        st.caption(f"Latest {Fmt.money(base_latest, sym)} · median {Fmt.money(base_norm, sym)}")
-
-        with st.expander("Where these defaults come from", expanded=False):
-            st.markdown(f"""
-<div class='exp-block'>
-<b>Discount rate {wacc_auto * 100:,.1f}%</b> — CAPM: risk-free {rf * 100:,.2f}% (live 10-year Treasury)
-+ beta {beta:,.2f} × equity risk premium {erp * 100:,.1f}% gives a cost of equity of
-{cost_equity * 100:,.1f}%. Blended with an after-tax cost of debt of
-{cost_debt * (1 - tax_rate) * 100:,.1f}% at weights {w_e * 100:,.0f}% equity / {w_d * 100:,.0f}% debt.<br><br>
-<b>Effective tax rate {tax_rate * 100:,.1f}%</b> — tax provision over pre-tax income from the latest
-income statement, clamped to a 0–40% band so a one-off credit cannot distort the model.<br><br>
-<b>Stage 1 growth {suggested * 100:,.1f}%</b> — the median of reported revenue growth, earnings growth and
-the multi-year revenue CAGR, capped at 15% for conservatism.<br><br>
-<b>Fade stage</b> — five further years growing at {g2 * 100:,.1f}%, halfway between stage 1 and the
-terminal rate, so growth decays rather than stopping abruptly.
-</div>""", unsafe_allow_html=True)
-
-    with c_out:
-        shares = co.shares
-        net_debt_disp = co.net_debt * fx
-        res = Valuation.dcf(base_fcf, g1, years1, g2, wacc, term_g, net_debt_disp, shares)
-        cur_price = (co.price or 0) * fx
-
-        if not res or not shares:
-            empty_state("The DCF cannot be computed for this symbol.",
-                        "It needs a share count and a positive free cash flow figure. Loss-making or "
-                        "cash-burning companies are better approached through the peer comparables section.")
-        else:
-            fair = res["fair_value"]
-            upside = safe_div(fair, cur_price)
-            upside = (upside - 1) if upside is not None else None
-            term_share = res["terminal_share"]
-            kpi_grid([
-                {"label": "Fair value per share", "value": Fmt.price(fair, sym),
-                 "sub": f"Against {Fmt.price(cur_price, sym)} in the market",
-                 "tone": "good" if (upside or 0) > 0.1 else "bad" if (upside or 0) < -0.1 else "warn"},
-                {"label": "Upside to fair value", "value": Fmt.as_pct(upside, signed=True),
-                 "sub": "Model versus market", "tone": tone_for((upside or 0) * 100 if upside is not None else None, 10, -10)},
-                {"label": "Enterprise value", "value": Fmt.money(res["enterprise_value"], sym),
-                 "sub": f"Market says {Fmt.money((info.get('enterpriseValue') or 0) * fx, sym)}", "tone": "flat"},
-                {"label": "Value beyond the forecast", "value": Fmt.as_pct(term_share),
-                 "sub": "Share of value in the terminal figure",
-                 "tone": tone_for((term_share or 0) * 100 if term_share else None, 60, 85, higher_better=False),
-                 "help": "The higher this is, the more the answer depends on assumptions no one can verify."},
-            ], min_width=195)
-
-            figv = go.Figure(go.Waterfall(
-                orientation="v", measure=["absolute", "relative", "total", "relative", "total"],
-                x=["Forecast cash flows", "Terminal value", "Enterprise value", "Net debt", "Equity value"],
-                y=[res["pv_explicit"], res["pv_terminal"], 0, -net_debt_disp, 0],
-                connector={"line": {"color": T["border"]}},
-                increasing={"marker": {"color": T["success"]}},
-                decreasing={"marker": {"color": T["danger"]}},
-                totals={"marker": {"color": T["accent"]}}))
-            figv.update_yaxes(title_text=sym)
-            style_fig(figv, height=310, legend="off")
-            figure(figv, "How the valuation is built",
-                   "Present value of the explicit forecast, plus the present value of everything after it, "
-                   "less net debt, giving the value attributable to shareholders.",
-                   "Look at the relative height of the first two bars. If the terminal bar dwarfs the forecast "
-                   "bar, the model is mostly an opinion about the distant future rather than a projection of "
-                   "the next few years.",
-                   f"Here {Fmt.as_pct(term_share)} of enterprise value sits in the terminal figure. "
-                   "Above roughly 75% is normal for a growth company and a reason to weight the sensitivity "
-                   "grid below more heavily than the point estimate.")
-
-            # --- Reverse DCF -------------------------------------------------
-            implied = Valuation.implied_growth(cur_price, base_fcf, years1, g2, wacc, term_g,
-                                               net_debt_disp, shares)
-            subhead("Reverse DCF — what the market is already assuming",
-                    "Holding your discount rate and terminal assumptions fixed, this solves for the stage-1 "
-                    "growth rate that would exactly justify today's price.")
-            if implied is None:
-                st.caption("No growth rate within a −60% to +100% range reproduces the current price under "
-                           "these assumptions — usually a sign the discount rate or starting cash flow needs revisiting.")
+    if co.is_lender:
+        section("Justified price-to-book",
+                "For a bank or insurer, debt is raw material, so a free cash flow DCF has nothing "
+                "meaningful to discount. Value comes from the return earned on book equity.")
+        c_in, c_out = st.columns([1, 2.15], vertical_alignment="top")
+        with c_in:
+            beta_l = float(np.clip(info.get("beta") if _isnum(info.get("beta")) else 1.0, 0.6, 2.5))
+            erp_l = st.slider("Equity risk premium (%)", 3.0, 8.0, 5.0, 0.25, key="lender_erp") / 100
+            ke = load_risk_free_rate() + beta_l * erp_l
+            roe0 = info.get("returnOnEquity") if _isnum(info.get("returnOnEquity")) else 0.10
+            roe = st.slider("Sustainable return on equity (%)", 0.0, 30.0,
+                            float(round(np.clip(roe0, 0.0, 0.30) * 100, 1)), 0.5) / 100
+            g = st.slider("Long-run growth (%)", 0.0, 5.0, 2.5, 0.1, key="lender_g") / 100
+        with c_out:
+            bvps = info.get("bookValue")
+            price_l = (co.price or 0) * fx
+            if not _isnum(bvps) or bvps <= 0 or ke <= g:
+                empty_state("Book value per share is not available for this symbol.")
             else:
-                gap = g1 - implied
+                pb = max((roe - g) / (ke - g), 0.0)
+                fair_l = pb * bvps * fx
+                up = fair_l / price_l - 1 if price_l else None
                 kpi_grid([
-                    {"label": "Growth priced in by the market", "value": Fmt.as_pct(implied),
-                     "sub": "Stage-1 growth implied by today's price", "tone": "flat"},
-                    {"label": "Growth you assumed", "value": Fmt.as_pct(g1),
-                     "sub": "Your stage-1 input", "tone": "flat"},
-                    {"label": "Difference", "value": Fmt.as_pct(gap, signed=True),
-                     "sub": "Positive means you are more optimistic than the market",
-                     "tone": "good" if gap > 0.01 else "bad" if gap < -0.01 else "warn"},
-                ], min_width=210)
+                    {"label": "Fair value per share", "value": Fmt.price(fair_l, sym),
+                     "sub": f"Against {Fmt.price(price_l, sym)} in the market",
+                     "tone": tone_for((up or 0) * 100 if up is not None else None, 10, -10)},
+                    {"label": "Upside to fair value", "value": Fmt.as_pct(up, signed=True), "sub": "Model versus market",
+                     "tone": tone_for((up or 0) * 100 if up is not None else None, 10, -10)},
+                    {"label": "Justified P/B", "value": Fmt.ratio(pb),
+                     "sub": f"Market pays {Fmt.ratio(safe_div(price_l, bvps * fx))}", "tone": "flat"},
+                    {"label": "Cost of equity", "value": Fmt.as_pct(ke), "sub": f"Beta {beta_l:,.2f}", "tone": "flat"},
+                ], min_width=195)
                 note(f"""
-At {Fmt.price(cur_price, sym)}, the market is implicitly assuming free cash flow grows about
-**{Fmt.as_pct(implied)}** a year through stage 1.
-- The useful question is not "is the fair value right" but **"is that implied growth achievable?"** Compare it
-against the company's own history: revenue has compounded at {Fmt.as_pct(extras.get('rev_cagr'))} over the
-reported period.
-- {'You are assuming faster growth than the market, which is where the upside in this model comes from. That view needs a reason: a product cycle, a margin programme, an end-market shift.' if gap > 0 else 'You are assuming slower growth than the market, so this model shows downside. The market may be seeing something your assumptions do not capture.'}
-- A reverse DCF sidesteps the biggest weakness of a forward DCF: it stops you arguing with a point estimate
-and makes you argue with an assumption instead.
-""", tone="pos" if gap > 0 else "warn")
+Justified P/B = (return on equity − growth) ÷ (cost of equity − growth) = **{Fmt.ratio(pb)}**.
+- The bank creates value only while its return on equity ({Fmt.as_pct(roe)}) stays above its cost of equity ({Fmt.as_pct(ke)}).
+- Test the return through a credit cycle: one year of unusually low provisions flatters it.
+""", tone="pos" if (up or 0) > 0.1 else "neg" if (up or 0) < -0.1 else "neu")
 
-            # --- Scenarios ----------------------------------------------------
-            subhead("Scenarios", "The same model under three futures, with a probability-weighted result.")
-            scen_defs = [
-                ("Bear", max(g1 - 0.06, -0.15), wacc + 0.015, max(term_g - 0.005, 0.0), 0.25),
-                ("Base", g1, wacc, term_g, 0.50),
-                ("Bull", g1 + 0.05, max(wacc - 0.01, term_g + 0.02), min(term_g + 0.005, 0.045), 0.25),
-            ]
-            rows, weighted = [], 0.0
-            for name, gg, ww, tt, prob in scen_defs:
-                r = Valuation.dcf(base_fcf, gg, years1, g2, ww, tt, net_debt_disp, shares)
-                if not r:
-                    continue
-                fv = r["fair_value"]
-                weighted += fv * prob
-                rows.append({"Scenario": name, "Stage 1 growth": gg * 100, "Discount rate": ww * 100,
-                             "Terminal growth": tt * 100, "Fair value": fv,
-                             "Upside %": (fv / cur_price - 1) * 100 if cur_price else np.nan,
-                             "Probability": prob * 100})
-            if rows:
-                sdf = pd.DataFrame(rows).set_index("Scenario")
-                s1, s2 = st.columns([1.3, 1])
-                with s1:
-                    table(sdf, "Scenario outcomes",
-                          "Each scenario flexes growth, the discount rate and terminal growth together, the way "
-                          "they actually move.",
-                          formats={"Stage 1 growth": "{:,.1f}%", "Discount rate": "{:,.1f}%",
-                                   "Terminal growth": "{:,.1f}%", "Fair value": "{:,.2f}",
-                                   "Upside %": "{:+,.1f}%", "Probability": "{:,.0f}%"})
-                with s2:
+    else:
+        section("Discounted cash flow",
+                "What the business is worth on its own cash generation, independent of what the market happens "
+                "to pay for it today.")
+
+        # --- Assumption defaults, derived rather than hardcoded --------------------
+        rf = load_risk_free_rate()
+        beta = info.get("beta") if _isnum(info.get("beta")) else 1.0
+        inc_a, bs_a, cf_a = co.inc, co.bs, co.cf
+        tax_rate = 0.21
+        if not inc_a.empty and {"Tax Provision", "Pretax Income"}.issubset(inc_a.columns):
+            pretax, taxp = last(inc_a, "Pretax Income"), last(inc_a, "Tax Provision")
+            if _isnum(pretax) and pretax and _isnum(taxp):
+                tax_rate = float(np.clip(taxp / pretax, 0.0, 0.40))
+        cost_debt = 0.05
+        int_exp = last(inc_a, "Interest Expense")
+        tot_debt = info.get("totalDebt") or last(bs_a, "Total Debt")
+        if _isnum(int_exp) and _isnum(tot_debt) and tot_debt:
+            cost_debt = float(np.clip(abs(int_exp) / tot_debt, 0.005, 0.20))
+
+        c_in, c_out = st.columns([1, 2.15], vertical_alignment="top")
+
+        with c_in:
+            st.markdown("<div class='eyebrow'>Assumptions</div>", unsafe_allow_html=True)
+            erp = st.slider("Equity risk premium (%)", 3.0, 8.0, 5.0, 0.25,
+                            help="The extra annual return investors demand for holding equities over government bonds.") / 100
+            wacc_auto, cost_equity, w_e, w_d = Valuation.capm_wacc(
+                beta, rf, erp, cost_debt, tax_rate, co.market_cap, info.get("totalDebt") or 0)
+            wacc_auto = float(np.clip(wacc_auto, 0.04, 0.20))
+            wacc = st.slider("Discount rate / WACC (%)", 4.0, 20.0, round(wacc_auto * 100, 1), 0.1,
+                             help="Pre-filled from CAPM using the live 10-year yield, the reported beta and the "
+                                  "company's own after-tax cost of debt.") / 100
+
+            rev_g = info.get("revenueGrowth") if _isnum(info.get("revenueGrowth")) else None
+            earn_g = info.get("earningsGrowth") if _isnum(info.get("earningsGrowth")) else None
+            hist_g = extras.get("rev_cagr")
+            candidates = [g for g in (rev_g, earn_g, hist_g) if g is not None]
+            suggested = float(np.clip(np.median(candidates) if candidates else 0.05, 0.0, 0.15))
+            g1 = st.slider("Stage 1 growth (%)", -10.0, 40.0, round(suggested * 100, 1), 0.5,
+                           help="Free cash flow growth during the explicit forecast.") / 100
+            years1 = st.slider("Stage 1 length (years)", 3, 10, 5)
+            term_g = st.slider("Terminal growth (%)", 0.0, 4.0, 2.5, 0.1,
+                               help="Perpetual growth after the fade. Must stay below long-run nominal GDP.") / 100
+            g2 = (g1 + term_g) / 2  # fade stage: converges from stage 1 toward the terminal rate
+
+            fcf_choice = segmented("Starting cash flow", ["Latest", "Normalised", "Custom"], key="fcf_basis",
+                                   help="Normalised uses the median free cash flow across reported years, which "
+                                        "avoids anchoring the whole model on one unusually good or bad year.")
+            sbc = last(cf_a, "Stock Based Compensation")
+            deduct_sbc = st.checkbox("Deduct stock-based compensation", value=True, key="dcf_sbc",
+                                     help="Shares paid to staff are a real cost to holders, though no cash leaves.")
+            base_latest = Valuation.to_fcff(co.base_fcf, int_exp, tax_rate, sbc if deduct_sbc else None) * fx
+            base_norm = Valuation.to_fcff(co.normalised_fcf, int_exp, tax_rate, sbc if deduct_sbc else None) * fx
+            if fcf_choice == "Latest":
+                base_fcf = base_latest
+            elif fcf_choice == "Normalised":
+                base_fcf = base_norm
+            else:
+                base_fcf = st.number_input(f"Free cash flow ({sym})", value=float(base_latest), step=float(abs(base_latest) / 20 or 1.0))
+            st.caption(f"Cash flow to the firm: latest {Fmt.money(base_latest, sym)} · median {Fmt.money(base_norm, sym)}. "
+                       f"Reported free cash flow plus after-tax interest"
+                       f"{', less stock pay' if deduct_sbc else ''}.")
+
+            with st.expander("Where these defaults come from", expanded=False):
+                st.markdown(f"""
+    <div class='exp-block'>
+    <b>Discount rate {wacc_auto * 100:,.1f}%</b> — CAPM: risk-free {rf * 100:,.2f}% (live 10-year Treasury)
+    + beta {beta:,.2f} × equity risk premium {erp * 100:,.1f}% gives a cost of equity of
+    {cost_equity * 100:,.1f}%. Blended with an after-tax cost of debt of
+    {cost_debt * (1 - tax_rate) * 100:,.1f}% at weights {w_e * 100:,.0f}% equity / {w_d * 100:,.0f}% debt.<br><br>
+    <b>Effective tax rate {tax_rate * 100:,.1f}%</b> — tax provision over pre-tax income from the latest
+    income statement, clamped to a 0–40% band so a one-off credit cannot distort the model.<br><br>
+    <b>Stage 1 growth {suggested * 100:,.1f}%</b> — the median of reported revenue growth, earnings growth and
+    the multi-year revenue CAGR, capped at 15% for conservatism.<br><br>
+    <b>Fade stage</b> — five further years growing at {g2 * 100:,.1f}%, halfway between stage 1 and the
+    terminal rate, so growth decays rather than stopping abruptly.
+    </div>""", unsafe_allow_html=True)
+
+        with c_out:
+            shares = co.shares
+            net_debt_disp = co.net_debt * fx
+            res = Valuation.dcf(base_fcf, g1, years1, g2, wacc, term_g, net_debt_disp, shares)
+            cur_price = (co.price or 0) * fx
+
+            if not res or not shares:
+                empty_state("The DCF cannot be computed for this symbol.",
+                            "It needs a share count and a positive free cash flow figure. Loss-making or "
+                            "cash-burning companies are better approached through the peer comparables section.")
+            else:
+                fair = res["fair_value"]
+                upside = safe_div(fair, cur_price)
+                upside = (upside - 1) if upside is not None else None
+                term_share = res["terminal_share"]
+                kpi_grid([
+                    {"label": "Fair value per share", "value": Fmt.price(fair, sym),
+                     "sub": f"Against {Fmt.price(cur_price, sym)} in the market",
+                     "tone": "good" if (upside or 0) > 0.1 else "bad" if (upside or 0) < -0.1 else "warn"},
+                    {"label": "Upside to fair value", "value": Fmt.as_pct(upside, signed=True),
+                     "sub": "Model versus market", "tone": tone_for((upside or 0) * 100 if upside is not None else None, 10, -10)},
+                    {"label": "Enterprise value", "value": Fmt.money(res["enterprise_value"], sym),
+                     "sub": f"Market says {Fmt.money((info.get('enterpriseValue') or 0) * fx, sym)}", "tone": "flat"},
+                    {"label": "Value beyond the forecast", "value": Fmt.as_pct(term_share),
+                     "sub": "Share of value in the terminal figure",
+                     "tone": tone_for((term_share or 0) * 100 if term_share else None, 60, 85, higher_better=False),
+                     "help": "The higher this is, the more the answer depends on assumptions no one can verify."},
+                ], min_width=195)
+
+                figv = go.Figure(go.Waterfall(
+                    orientation="v", measure=["absolute", "relative", "total", "relative", "total"],
+                    x=["Forecast cash flows", "Terminal value", "Enterprise value", "Net debt", "Equity value"],
+                    y=[res["pv_explicit"], res["pv_terminal"], 0, -net_debt_disp, 0],
+                    connector={"line": {"color": T["border"]}},
+                    increasing={"marker": {"color": T["success"]}},
+                    decreasing={"marker": {"color": T["danger"]}},
+                    totals={"marker": {"color": T["accent"]}}))
+                figv.update_yaxes(title_text=sym)
+                style_fig(figv, height=310, legend="off")
+                figure(figv, "How the valuation is built",
+                       "Present value of the explicit forecast, plus the present value of everything after it, "
+                       "less net debt, giving the value attributable to shareholders.",
+                       "Look at the relative height of the first two bars. If the terminal bar dwarfs the forecast "
+                       "bar, the model is mostly an opinion about the distant future rather than a projection of "
+                       "the next few years.",
+                       f"Here {Fmt.as_pct(term_share)} of enterprise value sits in the terminal figure. "
+                       "Above roughly 75% is normal for a growth company and a reason to weight the sensitivity "
+                       "grid below more heavily than the point estimate.")
+
+                # --- Reverse DCF -------------------------------------------------
+                implied = Valuation.implied_growth(cur_price, base_fcf, years1, g2, wacc, term_g,
+                                                   net_debt_disp, shares)
+                subhead("Reverse DCF — what the market is already assuming",
+                        "Holding your discount rate and terminal assumptions fixed, this solves for the stage-1 "
+                        "growth rate that would exactly justify today's price.")
+                if implied is None:
+                    st.caption("No growth rate within a −60% to +100% range reproduces the current price under "
+                               "these assumptions — usually a sign the discount rate or starting cash flow needs revisiting.")
+                else:
+                    gap = g1 - implied
                     kpi_grid([
-                        {"label": "Probability-weighted value", "value": Fmt.price(weighted, sym),
-                         "sub": f"{Fmt.as_pct(weighted / cur_price - 1 if cur_price else None, signed=True)} versus market",
-                         "tone": tone_for((weighted / cur_price - 1) * 100 if cur_price else None, 10, -10)},
-                        {"label": "Range width", "value": Fmt.price(sdf["Fair value"].max() - sdf["Fair value"].min(), sym),
-                         "sub": "Bull less bear — the honest uncertainty", "tone": "flat"},
-                    ], min_width=200, record=False)
+                        {"label": "Growth priced in by the market", "value": Fmt.as_pct(implied),
+                         "sub": "Stage-1 growth implied by today's price", "tone": "flat"},
+                        {"label": "Growth you assumed", "value": Fmt.as_pct(g1),
+                         "sub": "Your stage-1 input", "tone": "flat"},
+                        {"label": "Difference", "value": Fmt.as_pct(gap, signed=True),
+                         "sub": "Positive means you are more optimistic than the market",
+                         "tone": "good" if gap > 0.01 else "bad" if gap < -0.01 else "warn"},
+                    ], min_width=210)
+                    note(f"""
+    At {Fmt.price(cur_price, sym)}, the market is implicitly assuming free cash flow grows about
+    **{Fmt.as_pct(implied)}** a year through stage 1.
+    - The useful question is not "is the fair value right" but **"is that implied growth achievable?"** Compare it
+    against the company's own history: revenue has compounded at {Fmt.as_pct(extras.get('rev_cagr'))} over the
+    reported period.
+    - {'You are assuming faster growth than the market, which is where the upside in this model comes from. That view needs a reason: a product cycle, a margin programme, an end-market shift.' if gap > 0 else 'You are assuming slower growth than the market, so this model shows downside. The market may be seeing something your assumptions do not capture.'}
+    - A reverse DCF sidesteps the biggest weakness of a forward DCF: it stops you arguing with a point estimate
+    and makes you argue with an assumption instead.
+    """, tone="pos" if gap > 0 else "warn")
 
-            # --- Sensitivity ---------------------------------------------------
-            subhead("Sensitivity", "Fair value across a grid of discount rates and terminal growth rates.")
-            w_range = np.linspace(max(wacc - 0.02, term_g + 0.01), wacc + 0.02, 5)
-            g_range = np.linspace(max(term_g - 0.01, 0.0), term_g + 0.01, 5)
-            grid = [[(Valuation.dcf(base_fcf, g1, years1, g2, w, g, net_debt_disp, shares) or {}).get("fair_value", np.nan)
-                     for g in g_range] for w in w_range]
-            grid_df = pd.DataFrame(grid, index=[f"{w:.1%}" for w in w_range],
-                                   columns=[f"{g:.1%}" for g in g_range])
-            _sens_cs = [
-                [0.0, T["danger"]],
-                [0.35, "#f87171"],
-                [0.48, "#fecaca"],
-                [0.5, "rgba(241, 245, 249, 0.45)"],
-                [0.52, "#a7f3d0"],
-                [0.65, "#34d399"],
-                [1.0, T["success"]],
-            ]
-            figh = go.Figure(go.Heatmap(
-                z=grid_df.values, x=grid_df.columns, y=grid_df.index, colorscale=_sens_cs,
-                **({"zmid": cur_price} if cur_price and cur_price > 0 else {}),
-                text=[[f"{v:,.0f}" if _isnum(v) else Fmt.NA for v in row] for row in grid_df.values],
-                texttemplate="%{text}",
-                textfont=dict(size=11.5, family="IBM Plex Mono, monospace", color=T["text"]),
-                xgap=2, ygap=2,
-                colorbar=dict(title=f"Value<br>({sym})")))
-            style_fig(figh, height=330, legend="off")
-            figh.update_xaxes(title_text="Terminal growth", showspikes=False)
-            figh.update_yaxes(title_text="Discount rate", autorange="reversed", showspikes=False)
-            figure(figh, "Fair value sensitivity to discount rate and terminal growth",
-                   f"Fair value per share in {target_currency} across a grid around your base assumptions. "
-                   f"The market price today is {Fmt.price(cur_price, sym)}.",
-                   "Find the cells at or above the current price. If most of the grid clears it, the "
-                   "conclusion survives a range of reasonable assumptions. If only the top-right corner does — "
-                   "lowest discount rate, highest terminal growth — the case depends on everything going right.",
-                   "A DCF's honest output is a range, not a number. This grid is that range.",
-                   data=grid_df)
+                # --- Scenarios ----------------------------------------------------
+                subhead("Scenarios", "The same model under three futures, with a probability-weighted result.")
+                scen_defs = [
+                    ("Bear", max(g1 - 0.06, -0.15), wacc + 0.015, max(term_g - 0.005, 0.0), 0.25),
+                    ("Base", g1, wacc, term_g, 0.50),
+                    ("Bull", g1 + 0.05, max(wacc - 0.01, term_g + 0.02), min(term_g + 0.005, 0.045), 0.25),
+                ]
+                rows, weighted = [], 0.0
+                for name, gg, ww, tt, prob in scen_defs:
+                    r = Valuation.dcf(base_fcf, gg, years1, g2, ww, tt, net_debt_disp, shares)
+                    if not r:
+                        continue
+                    fv = r["fair_value"]
+                    weighted += fv * prob
+                    rows.append({"Scenario": name, "Stage 1 growth": gg * 100, "Discount rate": ww * 100,
+                                 "Terminal growth": tt * 100, "Fair value": fv,
+                                 "Upside %": (fv / cur_price - 1) * 100 if cur_price else np.nan,
+                                 "Probability": prob * 100})
+                if rows:
+                    sdf = pd.DataFrame(rows).set_index("Scenario")
+                    s1, s2 = st.columns([1.3, 1])
+                    with s1:
+                        table(sdf, "Scenario outcomes",
+                              "Each scenario flexes growth, the discount rate and terminal growth together, the way "
+                              "they actually move.",
+                              formats={"Stage 1 growth": "{:,.1f}%", "Discount rate": "{:,.1f}%",
+                                       "Terminal growth": "{:,.1f}%", "Fair value": "{:,.2f}",
+                                       "Upside %": "{:+,.1f}%", "Probability": "{:,.0f}%"})
+                    with s2:
+                        kpi_grid([
+                            {"label": "Probability-weighted value", "value": Fmt.price(weighted, sym),
+                             "sub": f"{Fmt.as_pct(weighted / cur_price - 1 if cur_price else None, signed=True)} versus market",
+                             "tone": tone_for((weighted / cur_price - 1) * 100 if cur_price else None, 10, -10)},
+                            {"label": "Range width", "value": Fmt.price(sdf["Fair value"].max() - sdf["Fair value"].min(), sym),
+                             "sub": "Bull less bear — the honest uncertainty", "tone": "flat"},
+                        ], min_width=200, record=False)
 
-            # --- Cross-method summary -------------------------------------------
-            subhead("Valuation summary across methods",
-                    "Every independent estimate this app can compute, on one scale, against the market price.")
-            eps = (info.get("trailingEps") or 0) * fx
-            bvps = (info.get("bookValue") or 0) * fx
-            methods = {
-                "DCF — base case": fair,
-                "DCF — probability weighted": weighted or None,
-                "Graham number": (Valuation.graham_number(info.get("trailingEps"), info.get("bookValue")) or 0) * fx or None,
-                "Peter Lynch (PEG = 1)": (Valuation.lynch_value(info.get("trailingEps"),
-                                                                (info.get("earningsGrowth") or 0) * 100) or 0) * fx or None,
-                "Analyst mean target": (info.get("targetMeanPrice") or 0) * fx or None,
-                "52-week high": (info.get("fiftyTwoWeekHigh") or 0) * fx or None,
-                "52-week low": (info.get("fiftyTwoWeekLow") or 0) * fx or None,
-            }
-            methods = {k: v for k, v in methods.items() if _isnum(v) and v > 0}
-            if methods:
-                figm = go.Figure(go.Bar(
-                    x=list(methods.values()), y=list(methods.keys()), orientation="h",
-                    marker_color=[T["success"] if v > cur_price else T["danger"] for v in methods.values()],
-                    text=[Fmt.price(v, sym) for v in methods.values()], textposition="outside", opacity=.85))
-                figm.add_vline(x=cur_price, line_width=2, line_dash="dash", line_color=T["text"],
-                               annotation_text="Market price", annotation_position="top")
-                figm.update_xaxes(title_text=f"Implied value per share ({sym})")
-                style_fig(figm, height=330, legend="off", margin=dict(l=8, r=70, t=26, b=8))
-                figure(figm, "Independent value estimates against the market price",
-                       "Each bar is a separate method's implied value per share; the dashed line is what the "
-                       "market is charging today.",
-                       "Bars to the **right** of the line imply the shares are cheap on that method; to the "
-                       "**left**, expensive. Agreement between methods that rest on different inputs — cash "
-                       "flows, book value, earnings — is far more persuasive than any single bar.",
-                       "Methods disagreeing sharply is information too: it usually means one input (a one-off "
-                       "earnings item, an unusual balance sheet, an aggressive growth assumption) is doing all "
-                       "the work.",
-                       data=pd.DataFrame({"Implied value": methods}))
+                # --- Sensitivity ---------------------------------------------------
+                subhead("Sensitivity", "Fair value across a grid of discount rates and terminal growth rates.")
+                w_range = np.linspace(max(wacc - 0.02, term_g + 0.01), wacc + 0.02, 5)
+                g_range = np.linspace(max(term_g - 0.01, 0.0), term_g + 0.01, 5)
+                grid = [[(Valuation.dcf(base_fcf, g1, years1, g2, w, g, net_debt_disp, shares) or {}).get("fair_value", np.nan)
+                         for g in g_range] for w in w_range]
+                grid_df = pd.DataFrame(grid, index=[f"{w:.1%}" for w in w_range],
+                                       columns=[f"{g:.1%}" for g in g_range])
+                _sens_cs = [
+                    [0.0, T["danger"]],
+                    [0.35, "#f87171"],
+                    [0.48, "#fecaca"],
+                    [0.5, "rgba(241, 245, 249, 0.45)"],
+                    [0.52, "#a7f3d0"],
+                    [0.65, "#34d399"],
+                    [1.0, T["success"]],
+                ]
+                figh = go.Figure(go.Heatmap(
+                    z=grid_df.values, x=grid_df.columns, y=grid_df.index, colorscale=_sens_cs,
+                    **({"zmid": cur_price} if cur_price and cur_price > 0 else {}),
+                    text=[[f"{v:,.0f}" if _isnum(v) else Fmt.NA for v in row] for row in grid_df.values],
+                    texttemplate="%{text}",
+                    textfont=dict(size=11.5, family="IBM Plex Mono, monospace", color=T["text"]),
+                    xgap=2, ygap=2,
+                    colorbar=dict(title=f"Value<br>({sym})")))
+                style_fig(figh, height=330, legend="off")
+                figh.update_xaxes(title_text="Terminal growth", showspikes=False)
+                figh.update_yaxes(title_text="Discount rate", autorange="reversed", showspikes=False)
+                figure(figh, "Fair value sensitivity to discount rate and terminal growth",
+                       f"Fair value per share in {target_currency} across a grid around your base assumptions. "
+                       f"The market price today is {Fmt.price(cur_price, sym)}.",
+                       "Find the cells at or above the current price. If most of the grid clears it, the "
+                       "conclusion survives a range of reasonable assumptions. If only the top-right corner does — "
+                       "lowest discount rate, highest terminal growth — the case depends on everything going right.",
+                       "A DCF's honest output is a range, not a number. This grid is that range.",
+                       data=grid_df)
 
-            note(f"""
-On these assumptions the model puts fair value at **{Fmt.price(fair, sym)}**, against a market price of
-{Fmt.price(cur_price, sym)} — a gap of **{Fmt.as_pct(upside, signed=True)}**.
-- **The two inputs that matter most** are the discount rate and the starting cash flow. A one-point change in
-the discount rate moves the answer far more than a one-point change in growth, because it compounds through
-every discount factor and through the terminal value.
-- **Before trusting the gap**, check that the starting free cash flow of {Fmt.money(base_fcf, sym)} is
-representative rather than a peak or a trough — the Normalised option uses the median of reported years for
-exactly this reason.
-- **A large gap is not proof the market is wrong.** More often it means your growth or risk assumptions differ
-from consensus, which the reverse DCF above makes explicit.
-""", tone="pos" if (upside or 0) > 0.1 else "neg" if (upside or 0) < -0.1 else "neu")
+                # --- Cross-method summary -------------------------------------------
+                subhead("Valuation summary across methods",
+                        "Every independent estimate this app can compute, on one scale, against the market price.")
+                eps = (info.get("trailingEps") or 0) * fx
+                bvps = (info.get("bookValue") or 0) * fx
+                methods = {
+                    "DCF — base case": fair,
+                    "DCF — probability weighted": weighted or None,
+                    "Graham number": (Valuation.graham_number(info.get("trailingEps"), info.get("bookValue")) or 0) * fx or None,
+                    "Peter Lynch (PEG = 1)": (Valuation.lynch_value(info.get("trailingEps"),
+                                                                    (info.get("earningsGrowth") or 0) * 100) or 0) * fx or None,
+                    "Analyst mean target": (info.get("targetMeanPrice") or 0) * fx or None,
+                    "52-week high": (info.get("fiftyTwoWeekHigh") or 0) * fx or None,
+                    "52-week low": (info.get("fiftyTwoWeekLow") or 0) * fx or None,
+                }
+                methods = {k: v for k, v in methods.items() if _isnum(v) and v > 0}
+                if methods:
+                    figm = go.Figure(go.Bar(
+                        x=list(methods.values()), y=list(methods.keys()), orientation="h",
+                        marker_color=[T["success"] if v > cur_price else T["danger"] for v in methods.values()],
+                        text=[Fmt.price(v, sym) for v in methods.values()], textposition="outside", opacity=.85))
+                    figm.add_vline(x=cur_price, line_width=2, line_dash="dash", line_color=T["text"],
+                                   annotation_text="Market price", annotation_position="top")
+                    figm.update_xaxes(title_text=f"Implied value per share ({sym})")
+                    style_fig(figm, height=330, legend="off", margin=dict(l=8, r=70, t=26, b=8))
+                    figure(figm, "Independent value estimates against the market price",
+                           "Each bar is a separate method's implied value per share; the dashed line is what the "
+                           "market is charging today.",
+                           "Bars to the **right** of the line imply the shares are cheap on that method; to the "
+                           "**left**, expensive. Agreement between methods that rest on different inputs — cash "
+                           "flows, book value, earnings — is far more persuasive than any single bar.",
+                           "Methods disagreeing sharply is information too: it usually means one input (a one-off "
+                           "earnings item, an unusual balance sheet, an aggressive growth assumption) is doing all "
+                           "the work.",
+                           data=pd.DataFrame({"Implied value": methods}))
+
+                note(f"""
+    On these assumptions the model puts fair value at **{Fmt.price(fair, sym)}**, against a market price of
+    {Fmt.price(cur_price, sym)} — a gap of **{Fmt.as_pct(upside, signed=True)}**.
+    - **The two inputs that matter most** are the discount rate and the starting cash flow. A one-point change in
+    the discount rate moves the answer far more than a one-point change in growth, because it compounds through
+    every discount factor and through the terminal value.
+    - **Before trusting the gap**, check that the starting free cash flow of {Fmt.money(base_fcf, sym)} is
+    representative rather than a peak or a trough — the Normalised option uses the median of reported years for
+    exactly this reason.
+    - **A large gap is not proof the market is wrong.** More often it means your growth or risk assumptions differ
+    from consensus, which the reverse DCF above makes explicit.
+    """, tone="pos" if (upside or 0) > 0.1 else "neg" if (upside or 0) < -0.1 else "neu")
 
 
 # ==============================================================================
